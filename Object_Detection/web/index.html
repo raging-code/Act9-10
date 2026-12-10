@@ -187,6 +187,7 @@ td .sw{display:inline-block;margin-right:9px}
         <div class="vf-msg" id="video-msg">Waiting for the camera to start…</div>
         <div class="hud live" id="live-tag"><i></i><span id="live-text">Offline</span></div>
         <div class="hud model">EfficientDet-Lite1</div>
+        <div class="hud" id="alert-hud" hidden style="top:52px;left:50%;transform:translateX(-50%);background:rgba(255,40,40,.88);color:#fff;font-size:14px;letter-spacing:.3px;border-color:#ff8080;white-space:nowrap"></div><!-- [patch-register] foreign-alert-hud -->
         <div class="hud" id="bg-hud" style="bottom:14px;left:14px;color:#ffd27a">Unknown-object detection OFF: press "Learn empty scene"</div><!-- [patch-register] unknown-objects-hud -->
       </div>
       <div class="throughput">
@@ -365,6 +366,7 @@ function render(d) {
     : '<li class="empty">No objects detected</li>';
 
   handleForeign(d, dets);
+  updateAlertHud(dets);
   handleVoice(d);
   const now = Date.now();
   dets.forEach(x => {
@@ -640,6 +642,18 @@ function updateBgTop(st) {
   hud.style.color = st === 'ready' ? 'var(--lime)' : '#ffd27a';
 }
 $('bg-btn-top').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint-top').innerText = m; }));
+
+/* [patch-register] foreign-alert-script */
+function updateAlertHud(dets) {
+  const hud = $('alert-hud');
+  if (!hud) return;
+  const names = [...new Set((dets || []).filter(x => x.foreign).map(x => x.label))];
+  hud.hidden = names.length === 0;
+  if (names.length) hud.innerText = '⚠ FOREIGN OBJECT: ' + names.join(', ');
+}
+$('bg-hud').style.cursor = 'pointer';
+$('bg-hud').title = 'Click to learn the empty scene';
+$('bg-hud').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint-top').innerText = m; }));
 
 loadCameras();
 loop();

@@ -398,7 +398,8 @@ const OD_UNKNOWN_CORE = `${PY} unknown-objects
 UNKNOWN_LABEL = "unknown object"
 UNKNOWN_COLOUR_DIFF = 40        # colour change (0-255, strongest of B/G/R) that counts as "different from the empty scene"
 UNKNOWN_MIN_FRAC = 0.004        # a changed area must cover at least 0.4% of the frame (a coin is ~1%)
-UNKNOWN_COVERED = 0.4           # ignore it if a recognised object already covers this much of it
+UNKNOWN_COVERED = 0.4           # ignore it if a recognised object (bottle, phone...) already covers this much of it
+UNKNOWN_SKIN = True             # near a person: hands, arms and faces are not "objects"
 BG_FRAMES = 15                  # frames averaged to learn the empty scene
 _bg = {"img": None, "acc": None, "n": 0, "learning": False}
 
@@ -432,36 +433,80 @@ def _with_unknown(frame, dets):
         return dets
 
 
-def unknown_blobs(frame, dets):
-    h, w = frame.shape[:2]
-    cur, ref = _bg_prep(frame), _bg["img"]
-    k = 2.0                                          # the comparison runs at half size
-    if cur.shape != ref.shape:                      # camera / resolution changed: scene must be re-learned
-        return []
-    diff = cur - ref
-    diff = np.abs(diff - np.median(diff[::2, ::2].reshape(-1, 3), axis=0))   # ignore a global brightness shift
-    mask = (diff.max(axis=2) > UNKNOWN_COLOUR_DIFF).astype(np.uint8) * 255
-    if mask.mean() / 255.0 > 0.5:                   # most of the image changed: camera moved or lights flipped
-        return []
+def _blob_boxes(mask):
+    """Clean a half-size change mask and return [(x, y, w, h, fill)] boxes in half-size pixels."""
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     out = []
     for c in cnts:
-        x, y, bw, bh = [int(v * k) for v in cv2.boundingRect(c)]    # back to full-frame pixels
+        x, y, bw, bh = cv2.boundingRect(c)
+        out.append((x, y, bw, bh, float(cv2.contourArea(c)) / max(bw * bh, 1)))
+    return out
+
+
+def _beside_people(fg, cur, people, k):
+    """Part of the change mask that is near a person: remove skin and the body itself, keep what is held."""
+    ch, cw = fg.shape
+    inside = np.zeros_like(fg)
+    zone = np.zeros_like(fg)
+    ycc = cv2.cvtColor(np.clip(cur, 0, 255).astype(np.uint8), cv2.COLOR_BGR2YCrCb)
+    skin = cv2.dilate(cv2.inRange(ycc, (0, 133, 77), (255, 173, 127)), np.ones((5, 5), np.uint8))
+    for (x1, y1, x2, y2) in people:
+        mx, my = int((x2 - x1) * 0.2 / k), int((y2 - y1) * 0.2 / k)          # people's arms stick out of the box
+        X1, Y1 = max(int(x1 / k) - mx, 0), max(int(y1 / k) - my, 0)
+        X2, Y2 = min(int(x2 / k) + mx, cw), min(int(y2 / k) + my, ch)
+        if X2 - X1 < 4 or Y2 - Y1 < 4:
+            continue
+        zone[Y1:Y2, X1:X2] = 255
+        sub = fg[Y1:Y2, X1:X2].copy()
+        if UNKNOWN_SKIN:
+            sub[skin[Y1:Y2, X1:X2] > 0] = 0
+        ks = int(np.clip(0.10 * (X2 - X1), 7, 51)) | 1                        # thicker than any held object
+        body = cv2.morphologyEx(sub, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks)))
+        rest = cv2.bitwise_and(sub, cv2.bitwise_not(cv2.dilate(body, np.ones((5, 5), np.uint8))))
+        if (body > 0).sum() > 50:                                             # sleeves etc. have the body's colour
+            region = cur[Y1:Y2, X1:X2]
+            col = np.median(region[body > 0], axis=0)
+            rest[np.abs(region - col).max(axis=2) < 45] = 0
+        head = int(y1 / k + 0.2 * (y2 - y1) / k) - Y1                          # top 20% of the person = hair, not an object
+        if head > 0:
+            rest[:head, :] = 0
+        inside[Y1:Y2, X1:X2] = np.maximum(inside[Y1:Y2, X1:X2], rest)
+    return inside, zone
+
+
+def unknown_blobs(frame, dets):
+    h, w = frame.shape[:2]
+    cur, ref = _bg_prep(frame), _bg["img"]
+    k = 2.0                                          # the comparison runs at half size
+    if cur.shape != ref.shape:                       # camera / resolution changed: scene must be re-learned
+        return []
+    diff = cur - ref
+    diff = np.abs(diff - np.median(diff[::2, ::2].reshape(-1, 3), axis=0))   # ignore a global brightness shift
+    fg = (diff.max(axis=2) > UNKNOWN_COLOUR_DIFF).astype(np.uint8) * 255
+    if fg.mean() / 255.0 > 0.5:                      # most of the image changed: camera moved or lights flipped
+        return []
+    people = [d["box"] for d in dets if d["label"] == "person"]
+    named = [d["box"] for d in dets if d["label"] != "person"]
+    if people:
+        inside, zone = _beside_people(fg, cur, people, k)
+        fg = np.maximum(cv2.bitwise_and(fg, cv2.bitwise_not(zone)), inside)
+    out = []
+    for (bx, by, bw, bh, fill) in _blob_boxes(fg):
+        x, y, bw, bh = int(bx * k), int(by * k), int(bw * k), int(bh * k)    # back to full-frame pixels
         area = bw * bh
         if area < UNKNOWN_MIN_FRAC * w * h:
             continue
-        covered = 0
-        for d in dets:                              # something the model already named (e.g. a person)
-            x1, y1, x2, y2 = d["box"]
+        covered = 0.0
+        for (x1, y1, x2, y2) in named:               # something the model already named (bottle, phone...)
             ix = max(0, min(x + bw, x2) - max(x, x1))
             iy = max(0, min(y + bh, y2) - max(y, y1))
             covered = max(covered, ix * iy / float(area))
         if covered >= UNKNOWN_COVERED:
             continue
-        out.append({"label": UNKNOWN_LABEL, "conf": round(float(cv2.contourArea(c)) * k * k / area, 2), "cls": -1,
-                    "foreign": True, "box": (int(x), int(y), int(x + bw), int(y + bh))})
+        out.append({"label": UNKNOWN_LABEL, "conf": 1.0, "cls": -1, "foreign": True,
+                    "box": (x, y, x + bw, y + bh)})
     return out
 
 
@@ -518,7 +563,7 @@ const OD_BG_BLOCK = `
       <div class="blk" id="bg-blk"><!-- ${HTML} unknown-objects-top -->
         <div class="h">Unknown objects <span id="bg-state">Off</span></div>
         <button class="btn go" id="bg-btn-top" style="width:100%">Learn empty scene</button>
-        <div class="hint" id="bg-hint-top" style="margin:8px 0 0">Remove the objects you want to catch from the camera view, press this, then put them back.</div>
+        <div class="hint" id="bg-hint-top" style="margin:8px 0 0">Step out of view and clear the objects you want to catch, press this (or click the badge on the video), then bring them back.</div>
       </div>`;
 
 const OD_BG_HUD = `
@@ -538,6 +583,24 @@ function updateBgTop(st) {
   hud.style.color = st === 'ready' ? 'var(--lime)' : '#ffd27a';
 }
 $('bg-btn-top').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint-top').innerText = m; }));
+
+`;
+
+
+const OD_ALERT_HUD = `
+        <div class="hud" id="alert-hud" hidden style="top:52px;left:50%;transform:translateX(-50%);background:rgba(255,40,40,.88);color:#fff;font-size:14px;letter-spacing:.3px;border-color:#ff8080;white-space:nowrap"></div><!-- ${HTML} foreign-alert-hud -->`;
+
+const OD_ALERT_SCRIPT = `/* ${HTML} foreign-alert-script */
+function updateAlertHud(dets) {
+  const hud = $('alert-hud');
+  if (!hud) return;
+  const names = [...new Set((dets || []).filter(x => x.foreign).map(x => x.label))];
+  hud.hidden = names.length === 0;
+  if (names.length) hud.innerText = '⚠ FOREIGN OBJECT: ' + names.join(', ');
+}
+$('bg-hud').style.cursor = 'pointer';
+$('bg-hud').title = 'Click to learn the empty scene';
+$('bg-hud').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint-top').innerText = m; }));
 
 `;
 
@@ -605,6 +668,24 @@ if (fs.existsSync(path.join(od, "app.py"))) {
         if (t.includes("UNKNOWN_COLOUR_DIFF")) return "already";
         const re = /# \[patch-register\] unknown-objects\n[\s\S]*?(?=@eel\.expose\ndef learn_background)/;
         return re.test(t) ? t.replace(re, () => OD_UNKNOWN_CORE) : null;
+      },
+    ],
+    [
+      "unknown objects v3: objects held in front of a person (skin and body ignored)",
+      (t) => {
+        if (t.includes("UNKNOWN_SKIN")) return "already";
+        const re = /# \[patch-register\] unknown-objects\n[\s\S]*?(?=@eel\.expose\ndef learn_background)/;
+        return re.test(t) ? t.replace(re, () => OD_UNKNOWN_CORE) : null;
+      },
+    ],
+    [
+      "unknown objects are never dropped for being small (coin)",
+      (t) => {
+        if (t.includes(`${PY} unknown-min-size`)) return "already";
+        if (!t.includes("def confirm(")) return "already";          // no size filter in this copy of app.py
+        const old = 'if (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]) >= MIN_BOX_FRAC * frame_area]';
+        if (!t.includes(old)) return null;
+        return t.replace(old, () => `if d["label"] == "unknown object" or (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]) >= MIN_BOX_FRAC * frame_area]  ${PY} unknown-min-size`);
       },
     ],
   ]);
@@ -677,6 +758,29 @@ if (fs.existsSync(path.join(od, "app.py"))) {
           if (t.includes("updateBgTop(d.bg)")) return "already";
           const old = "updateBg(d.bg);";
           return t.includes(old) ? t.replace(old, () => "updateBg(d.bg); updateBgTop(d.bg);") : null;
+        },
+      ],
+      [
+        "red FOREIGN OBJECT banner on the video",
+        (t) => {
+          if (t.includes(`${HTML} foreign-alert-hud`)) return "already";
+          const re = /(<div class="hud model">[^<]*<\/div>)/;
+          return re.test(t) ? t.replace(re, (m) => m + OD_ALERT_HUD) : null;
+        },
+      ],
+      [
+        "script for the banner + clickable ON/OFF badge",
+        (t) => {
+          if (t.includes(`${HTML} foreign-alert-script`)) return "already";
+          return insertBefore(t, /loadCameras\(\);\nloop\(\);\n<\/script>/, OD_ALERT_SCRIPT);
+        },
+      ],
+      [
+        "banner follows the detections",
+        (t) => {
+          if (t.includes("updateAlertHud(dets);")) return "already";
+          const old = "  handleForeign(d, dets);\n";
+          return t.includes(old) ? t.replace(old, () => old + "  updateAlertHud(dets);\n") : null;
         },
       ],
       [
