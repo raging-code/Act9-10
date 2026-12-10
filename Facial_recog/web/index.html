@@ -395,7 +395,7 @@ function addEvent(e) {
   $('latest-name').style.color = e.known ? 'var(--lime)' : 'var(--red)';
   $('latest-meta').innerText = (e.known ? 'Recognized' : 'Unknown face') + ' at ' + e.time + ' · score ' + e.sim.toFixed(2);
   $('latest-reg').hidden = e.known;
-  botSay(e.known ? 'Hello ' + e.name + '.' : 'Unknown face detected. Type a name and say register to enroll it.');
+  if (!e.known) botSay('Unknown face detected. Type a name and say register to enroll it.');
 }
 
 async function loadPeople() {
@@ -474,7 +474,7 @@ function runCommand(raw) {
   else if (/who|what|see|this/.test(t)) {
     botSay(lastFaces.length ? 'I see ' + lastFaces.map(f => f.name === 'Unknown' ? 'an unknown person' : f.name).join(', ') + '.' : 'I do not see any faces right now.');
   }
-  else botSay('Sorry, I did not understand. Try: who do you see, how many faces, any unknown, register, or list people.');
+  else botSay('I did not understand it.');
 }
 
 function setMic() {
@@ -648,6 +648,51 @@ botSay = function (text) {
   u.onend = () => { if (u === botUtterance) botQuietAt = Date.now() + 500; };
   u.onerror = e => { if (u === botUtterance && e.error !== 'interrupted' && e.error !== 'canceled') speechProblem(e.error); };
   speechSynthesis.speak(u);
+};
+
+/* [patch-tts] mms-voice-script: play the Pi-generated MMS voice on this device */
+let voiceCtx = null, voiceSource = null, voiceSeq = 0, voiceNoted = false;
+function unlockVoice() {                                   // browsers only allow sound after a click or key press
+  voiceCtx = voiceCtx || new (window.AudioContext || window.webkitAudioContext)();
+  if (voiceCtx.state === 'suspended') voiceCtx.resume();
+}
+addEventListener('pointerdown', unlockVoice);
+addEventListener('keydown', unlockVoice);
+function stopVoice() {
+  if (voiceSource) { try { voiceSource.stop(); } catch (e) {} voiceSource = null; }
+  if (window.speechSynthesis) speechSynthesis.cancel();
+  botQuietAt = 0;
+}
+function browserVoice(text) {                              // stand-in while the MMS voice is not ready
+  if (!window.speechSynthesis) return;
+  const u = botUtterance = new SpeechSynthesisUtterance(text);
+  u.lang = 'en-US';
+  botQuietAt = Date.now() + 1500 + text.length * 90;
+  u.onend = () => { if (u === botUtterance) botQuietAt = Date.now() + 500; };
+  speechSynthesis.speak(u);
+}
+botSay = async function (text) {
+  botLog('bot', text);
+  if (!voiceEnabled) return;
+  const seq = ++voiceSeq;
+  stopVoice();
+  try {
+    const r = await eel.tts(text)();
+    if (seq !== voiceSeq) return;                          // something newer is being said
+    if (!r.ok) {
+      if (!voiceNoted) { voiceNoted = true; botLog('bot', 'Using the browser voice for now: ' + r.message); }
+      browserVoice(text);
+      return;
+    }
+    unlockVoice();
+    const sound = await voiceCtx.decodeAudioData(Uint8Array.from(atob(r.wav), c => c.charCodeAt(0)).buffer);
+    if (seq !== voiceSeq) return;
+    const src = voiceSource = voiceCtx.createBufferSource();
+    src.buffer = sound;
+    src.connect(voiceCtx.destination);
+    botQuietAt = Date.now() + sound.duration * 1000 + 500;   // the mic ignores our own voice
+    src.start();
+  } catch (e) { browserVoice(text); }
 };
 
 async function micStart() {

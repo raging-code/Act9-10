@@ -11,3 +11,4 @@ vosk-model-*/
 certs/
 registered_items.json
 Facial_recog/faces/
+tts-model/

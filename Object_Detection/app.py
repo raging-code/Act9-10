@@ -24,6 +24,8 @@ PACKAGES = [   # (import name(s), pip spec, required, optional check code)
     ("numpy", "numpy", True, None),
     ("gpiozero", "gpiozero", False, None),          # buzzer (optional)
     ("vosk", "vosk", False, None),                  # offline voice (optional)
+    ("torch", "torch", False, None),                # Activity 8 voice (MMS-TTS)
+    ("transformers", "transformers", False, None),
 ]
 
 
@@ -68,7 +70,8 @@ def _bootstrap():
         if found or (not required and spec in skipped):
             continue
         print(f"[setup] Installing {spec} ...")
-        rc = subprocess.call([sys.executable, "-m", "pip", "install", "--no-cache-dir", spec])
+        rc = subprocess.call([sys.executable, "-m", "pip", "install", "--no-cache-dir", spec]
+                             + (["--index-url", "https://download.pytorch.org/whl/cpu"] if spec == "torch" else []))
         if rc != 0 and required:
             sys.exit(f"[setup] Failed to install {spec}. Check the internet connection and free disk space.")
         if rc != 0:
@@ -930,6 +933,183 @@ def speak(text):
         return False
 
 
+# [patch-tts] mms-voice: the same English voice as Activity 8 (Meta MMS-TTS, facebook/mms-tts-eng)
+TTS_MODEL = os.environ.get("TTS_MODEL", "facebook/mms-tts-eng")
+TTS_DIR = os.path.join(HERE, "..", "tts-model")          # shared by both apps, not committed
+_tts = {"state": "loading", "error": "", "engine": None, "cache": {}}
+_tts_lock = threading.Lock()
+
+
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+         "fifteen sixteen seventeen eighteen nineteen").split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_SCALES = ((10 ** 9, "billion"), (10 ** 6, "million"), (1000, "thousand"))
+
+
+def int_to_en(n):
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + (" " + _ONES[n % 10] if n % 10 else "")
+    if n < 1000:
+        return _ONES[n // 100] + " hundred" + (" " + int_to_en(n % 100) if n % 100 else "")
+    for size, name in _SCALES:
+        if n >= size:
+            rest = n % size
+            return int_to_en(n // size) + " " + name + (" " + int_to_en(rest) if rest else "")
+    return str(n)
+
+
+def compress_gaps(wav, sr, max_gap=0.18, thresh_db=-40.0, win=0.01):
+    """Shorten silences longer than max_gap (seconds) INSIDE a waveform to max_gap.
+    MMS/VITS sometimes samples a ~1s pause at a word boundary; this removes it.
+    Leading and trailing silence are left untouched."""
+    if len(wav) < sr // 10:
+        return wav
+    h = max(1, int(sr * win))
+    n = len(wav) // h
+    if n < 3:
+        return wav
+    env = np.sqrt((wav[: n * h].reshape(n, h) ** 2).mean(axis=1))
+    peak = float(env.max())
+    if peak <= 0:
+        return wav
+    quiet = env < peak * (10 ** (thresh_db / 20.0))
+    voiced = np.flatnonzero(~quiet)
+    if len(voiced) == 0:
+        return wav
+    first, last = int(voiced[0]), int(voiced[-1])
+    keep = int(max_gap / win)
+    out, i = [wav[: first * h]], first
+    while i <= last:
+        j = i
+        while j <= last and quiet[j] == quiet[i]:
+            j += 1
+        seg = wav[i * h : j * h]
+        if quiet[i] and (j - i) > keep:
+            half = keep * h // 2
+            seg = np.concatenate([seg[:half], seg[-half:]])
+        out.append(seg)
+        i = j
+    out.append(wav[(last + 1) * h :])
+    return np.concatenate(out).astype(np.float32)
+
+
+def trim_edges(wav, sr, thresh_db=-40.0, win=0.01, pad=0.02, fade=0.008):
+    """Cut leading/trailing near-silence (keeping 'pad' seconds) and add a tiny
+    fade in/out so joined chunks don't click."""
+    if len(wav) < sr // 20:
+        return wav
+    h = max(1, int(sr * win))
+    n = len(wav) // h
+    if n < 2:
+        return wav
+    env = np.sqrt((wav[: n * h].reshape(n, h) ** 2).mean(axis=1))
+    peak = float(env.max())
+    if peak <= 0:
+        return wav
+    voiced = np.flatnonzero(env >= peak * (10 ** (thresh_db / 20.0)))
+    if len(voiced) == 0:
+        return wav
+    a = max(0, int(voiced[0]) * h - int(pad * sr))
+    b = min(len(wav), (int(voiced[-1]) + 1) * h + int(pad * sr))
+    out = wav[a:b].astype(np.float32).copy()
+    f = min(int(fade * sr), len(out) // 2)
+    if f > 1:
+        ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
+        out[:f] *= ramp
+        out[-f:] *= ramp[::-1]
+    return out
+
+
+def _tts_words(text):
+    """MMS silently drops digits and punctuation, so numbers are spelled out first."""
+    import re
+
+    def number(m):
+        whole, _, frac = m.group(0).partition(".")
+        out = int_to_en(int(whole)) if len(whole) <= 12 else " ".join(_ONES[int(d)] for d in whole)
+        if frac:
+            out += " point " + " ".join(_ONES[int(d)] for d in frac)
+        return " " + out + " "
+
+    text = re.sub(r"\d+(\.\d+)?", number, text.replace("&", " and "))
+    text = re.sub(r"[^a-zA-Z0-9\s'-]", " ", text).lower()
+    return " ".join(text.split())
+
+
+def _load_voice():
+    try:
+        import torch
+        from transformers import AutoTokenizer, VitsModel
+        print("[tts] loading the voice (first time downloads about 150 MB)...", flush=True)
+        try:
+            tok = AutoTokenizer.from_pretrained(TTS_MODEL, cache_dir=TTS_DIR, local_files_only=True)
+            model = VitsModel.from_pretrained(TTS_MODEL, cache_dir=TTS_DIR, local_files_only=True)
+        except OSError:
+            tok = AutoTokenizer.from_pretrained(TTS_MODEL, cache_dir=TTS_DIR)
+            model = VitsModel.from_pretrained(TTS_MODEL, cache_dir=TTS_DIR)
+        model.eval()
+        model.noise_scale_duration = 0.1                   # same setting as Activity 8: no long random pauses
+        torch.set_num_threads(2)                           # leave cores for the camera
+        _tts.update(engine=(tok, model, torch), state="ready")
+        print("[tts] voice ready", flush=True)
+    except Exception as e:
+        _tts.update(state="error", error="%s: %s" % (type(e).__name__, e))
+        print("[tts] voice not available:", _tts["error"], flush=True)
+
+
+def load_voice():
+    threading.Thread(target=_load_voice, daemon=True).start()
+
+
+def _synthesize(text):
+    """Return the spoken text as base64 WAV."""
+    import hashlib
+    import io
+    import wave
+    tok, model, torch = _tts["engine"]
+    with _tts_lock:
+        if text in _tts["cache"]:
+            return _tts["cache"][text]
+        inputs = tok(text, return_tensors="pt")
+        torch.manual_seed(int(hashlib.sha1(text.encode()).hexdigest(), 16) % (2 ** 31))
+        with torch.inference_mode():
+            audio = model(**inputs).waveform[0].cpu().numpy().astype(np.float32)
+        rate = int(model.config.sampling_rate)
+        audio = trim_edges(compress_gaps(audio, rate), rate)
+        peak = float(np.abs(audio).max()) if len(audio) else 0.0
+        if peak > 0:
+            audio = audio / peak * 0.9
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+        out = base64.b64encode(buf.getvalue()).decode()
+        _tts["cache"][text] = out
+        while len(_tts["cache"]) > 60:
+            _tts["cache"].pop(next(iter(_tts["cache"])))
+        return out
+
+
+@eel.expose
+def tts(text):
+    if _tts["state"] != "ready":
+        why = _tts["error"] if _tts["state"] == "error" else "the voice is still loading."
+        return {"ok": False, "message": why}
+    words = _tts_words(str(text)[:300])
+    if not words:
+        return {"ok": False, "message": "nothing to say."}
+    try:
+        import gevent                                      # run in a real thread so the video does not freeze
+        return {"ok": True, "wav": gevent.get_hub().threadpool.apply(_synthesize, (words,))}
+    except Exception as e:
+        print("[tts] error:", repr(e))
+        return {"ok": False, "message": repr(e)}
+
+
 # [patch-mic] browser-mic: the audio comes from the browser, speech is recognised here (offline)
 VOSK_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
 _vosk = {"model": None, "status": "", "recs": {}, "next": 0}
@@ -1138,6 +1318,7 @@ if __name__ == "__main__":
     threading.Thread(target=voice_loop, daemon=True).start()
     SCHEME = enable_https()   # [patch-mic] start
     fetch_model_if_missing()
+    load_voice()
     print_urls(SCHEME)
     # [patch.mjs] no browser auto-open, reachable from the whole network
     eel.start("index.html", mode=None, host="0.0.0.0", port=PORT, close_callback=on_close)
