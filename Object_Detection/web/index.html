@@ -325,7 +325,7 @@ function render(d) {
   if (dets.length) {
     const top = dets.reduce((a, b) => b.conf > a.conf ? b : a);
     $('top-det').innerText = top.label;
-    $('top-det').style.color = col(top.cls);
+    $('top-det').style.color = top.foreign ? '#ff3c3c' : col(top.cls); /* [patch.mjs] foreign-colour */
     $('top-conf').innerText = 'Best match ' + top.conf.toFixed(2);
   } else {
     $('top-det').innerText = 'Nothing yet';
@@ -334,10 +334,10 @@ function render(d) {
   }
 
   const counts = {};
-  dets.forEach(x => { (counts[x.label] = counts[x.label] || { n: 0, cls: x.cls }).n++; });
+  dets.forEach(x => { (counts[x.label] = counts[x.label] || { n: 0, cls: x.cls, foreign: x.foreign }).n++; });
   const keys = Object.keys(counts);
   $('chips').innerHTML = keys.length
-    ? keys.map(k => `<li><i style="background:${col(counts[k].cls)}"></i>${esc(k)}<b>×${counts[k].n}</b></li>`).join('')
+    ? keys.map(k => `<li><i style="background:${(counts[k].foreign ? '#ff3c3c' : col(counts[k].cls))}"></i>${esc(k)}<b>×${counts[k].n}</b></li>`).join('')
     : '<li class="empty">No objects detected</li>';
 
   handleForeign(d, dets);

@@ -435,6 +435,32 @@ def capture_loop():
         cap.release()
 
 
+# [patch.mjs] confirm-filter
+from collections import deque
+CONFIRM_WINDOW, CONFIRM_HITS = 5, 3    # a detection must show up in 3 of the last 5 frames
+MIN_BOX_FRAC = 0.01                    # ignore boxes smaller than 1% of the frame
+_hist = deque(maxlen=CONFIRM_WINDOW)
+
+
+def _iou(a, b):
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def confirm(dets, frame_area):
+    """Drop tiny boxes and one-frame ghosts: keep a detection only if the same label was seen
+    at roughly the same place in enough of the recent frames."""
+    dets = [d for d in dets
+            if (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]) >= MIN_BOX_FRAC * frame_area]
+    _hist.append(dets)
+    return [d for d in dets
+            if sum(any(p["label"] == d["label"] and _iou(p["box"], d["box"]) > 0.3 for p in past)
+                   for past in _hist) >= CONFIRM_HITS]
+
+
 # ------------------------------------------------------------------ THREAD 2: detect + encode
 def process_loop():
     last_seq, count, fps, last_t = -1, 0, 0.0, time.time()
@@ -452,7 +478,7 @@ def process_loop():
         if state["detect"]:
             if count % SKIP_FRAMES == 0:
                 try:
-                    cached = detect(frame, state["conf"])
+                    cached = confirm(detect(frame, state["conf"]), frame.shape[0] * frame.shape[1])  # [patch.mjs] confirm-use
                 except Exception as e:
                     print("Detection error:", repr(e))
                     cached = []

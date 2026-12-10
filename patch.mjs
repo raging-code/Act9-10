@@ -16,6 +16,10 @@
  *   6. V4L2 backend    -> the webcam is opened with V4L2 instead of GStreamer (no GStreamer warnings,
  *                         MJPG / resolution settings are honoured).
  *   7. Friendly error  -> clear message instead of a traceback when a model file is missing.
+ *   8. Fewer false hits-> (Object_Detection) tiny boxes are ignored and a detection is only shown /
+ *                         counted / alarmed when it appears in 3 of the last 5 frames.
+ *   9. Matching colours-> (Object_Detection page) foreign objects are red in the side panel too,
+ *                         like their box on the video (they were purple/green before).
  *
  * Usage (Node 18+), from the folder that contains Facial_recog/ and Object_Detection/:
  *     node patch.mjs
@@ -189,6 +193,34 @@ const NEW_LIST_CAMERAS = `def list_cameras(max_test=32):
             found.append(i)
     return sorted(found)`;
 
+const NEW_CONFIRM = `${MARK} confirm-filter
+from collections import deque
+CONFIRM_WINDOW, CONFIRM_HITS = 5, 3    # a detection must show up in 3 of the last 5 frames
+MIN_BOX_FRAC = 0.01                    # ignore boxes smaller than 1% of the frame
+_hist = deque(maxlen=CONFIRM_WINDOW)
+
+
+def _iou(a, b):
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def confirm(dets, frame_area):
+    """Drop tiny boxes and one-frame ghosts: keep a detection only if the same label was seen
+    at roughly the same place in enough of the recent frames."""
+    dets = [d for d in dets
+            if (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]) >= MIN_BOX_FRAC * frame_area]
+    _hist.append(dets)
+    return [d for d in dets
+            if sum(any(p["label"] == d["label"] and _iou(p["box"], d["box"]) > 0.3 for p in past)
+                   for past in _hist) >= CONFIRM_HITS]
+
+
+`;
+
 // ---------------------------------------------------------------- shared patch steps (both apps)
 function commonSteps() {
   return [
@@ -283,6 +315,27 @@ if (fs.existsSync(path.join(od, "app.py"))) {
   patchFile(path.join(od, "app.py"), [
     ...commonSteps(),
     [
+      "ignore tiny boxes + require 3 of 5 frames before showing a detection",
+      (t) => {
+        if (t.includes(`${MARK} confirm-filter`)) return "already";
+        const re = /(# -+ THREAD 2: detect \+ encode\n)/;
+        if (!re.test(t)) return null;
+        return t.replace(re, (m) => NEW_CONFIRM + m);
+      },
+    ],
+    [
+      "use the filter in the detection loop",
+      (t) => {
+        if (t.includes(`${MARK} confirm-use`)) return "already";
+        const old = 'cached = detect(frame, state["conf"])';
+        if (!t.includes(old)) return null;
+        return t.replace(
+          old,
+          () => `cached = confirm(detect(frame, state["conf"]), frame.shape[0] * frame.shape[1])  ${MARK} confirm-use`
+        );
+      },
+    ],
+    [
       "friendly error when a model file is missing",
       (t) => {
         if (t.includes(`${MARK} model-check`)) return "already";
@@ -296,6 +349,26 @@ if (fs.existsSync(path.join(od, "app.py"))) {
       },
     ],
   ]);
+  const html = path.join(od, "web", "index.html");
+  if (fs.existsSync(html)) {
+    const RED = "#ff3c3c";
+    patchFile(html, [
+      [
+        "side panel shows foreign objects in red (same as the box on the video)",
+        (t) => {
+          if (t.includes("[patch.mjs] foreign-colour")) return "already";
+          const a = "$('top-det').style.color = col(top.cls);";
+          const b = "{ n: 0, cls: x.cls }";
+          const c = "col(counts[k].cls)";
+          if (!t.includes(a) || !t.includes(b) || !t.includes(c)) return null;
+          return t
+            .replace(a, () => `$('top-det').style.color = top.foreign ? '${RED}' : col(top.cls); /* [patch.mjs] foreign-colour */`)
+            .replace(b, () => "{ n: 0, cls: x.cls, foreign: x.foreign }")
+            .replace(c, () => `(counts[k].foreign ? '${RED}' : col(counts[k].cls))`);
+        },
+      ],
+    ]);
+  }
   log("");
 }
 
