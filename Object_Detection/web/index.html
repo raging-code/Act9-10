@@ -269,6 +269,20 @@ td .sw{display:inline-block;margin-right:9px}
     </div>
   </section>
 
+  <!-- [patch-register] register-items-panel -->
+  <section class="lower" style="grid-template-columns:1fr">
+    <div class="panel">
+      <div class="h">Manually registered items <span id="reg-count">0 registered</span></div>
+      <div class="hint">Found a foreign object? Type its name and register it. It is saved and listed here for everyone using the dashboard.</div>
+      <div class="row-in">
+        <input id="reg-item-input" aria-label="Foreign object name" placeholder="e.g. screwdriver, unknown bag" maxlength="40" autocomplete="off">
+        <button class="btn go" id="reg-item-btn" style="padding:9px 16px">Register</button>
+      </div>
+      <div class="hint" id="reg-item-msg" aria-live="polite" style="min-height:16px"></div>
+      <ul class="fo-list" id="reg-list" style="max-height:260px"><li class="empty" style="display:block;border:none;padding:0">No items registered yet.</li></ul>
+    </div>
+  </section>
+
   <footer class="foot">
     <div><strong id="status-message">Waiting for camera…</strong></div>
     <div>Last frame at <strong id="last-update">--</strong></div>
@@ -296,6 +310,7 @@ function setConnection(ok) {
 }
 
 function render(d) {
+  if (d.registered_ver !== undefined && d.registered_ver !== regVer) { regVer = d.registered_ver; loadRegistered(); } /* [patch-register] register-items-hook */
   if (d.image) {
     lastFrameImage = 'data:image/jpeg;base64,' + d.image;
     $('video').src = lastFrameImage;
@@ -544,6 +559,40 @@ $('mic-btn').addEventListener('click', toggleMic);
 const sendCmd = () => { runCommand($('cmd-input').value); $('cmd-input').value = ''; };
 $('cmd-btn').addEventListener('click', sendCmd);
 $('cmd-input').addEventListener('keydown', e => { if (e.key === 'Enter') sendCmd(); });
+
+/* [patch-register] register-items-script */
+let regVer = -1;
+async function loadRegistered() {
+  try {
+    const list = await eel.list_registered()();
+    $('reg-count').innerText = list.length + ' registered';
+    $('reg-list').innerHTML = list.length ? list.map(it => `
+      <li>
+        <div><span class="nm">${esc(it.name)}</span> <span class="meta">${esc(it.time)}</span></div>
+        <div class="fo-btns"><span class="tag verified">Foreign</span><button class="mini" data-reg-del="${it.id}">Remove</button></div>
+      </li>`).join('') : '<li class="empty" style="display:block;border:none;padding:0">No items registered yet.</li>';
+  } catch (e) { console.error(e); }
+}
+async function registerItem() {
+  const input = $('reg-item-input'), msg = $('reg-item-msg');
+  const name = input.value.trim();
+  if (!name) { msg.innerText = "Type the item's name first."; input.focus(); return; }
+  $('reg-item-btn').disabled = true;
+  try {
+    const r = await eel.register_item(name)();
+    msg.innerText = r.message;
+    msg.style.color = r.ok ? 'var(--lime)' : '#ffb3b3';
+    if (r.ok) { input.value = ''; regVer = -1; loadRegistered(); }
+  } catch (e) { msg.innerText = 'Could not register: ' + e; msg.style.color = '#ffb3b3'; }
+  $('reg-item-btn').disabled = false;
+}
+$('reg-item-btn').addEventListener('click', registerItem);
+$('reg-item-input').addEventListener('keydown', e => { if (e.key === 'Enter') registerItem(); });
+$('reg-list').addEventListener('click', e => {
+  const id = e.target.dataset && e.target.dataset.regDel;
+  if (id && confirm('Remove this registered item?')) eel.delete_registered(+id)().then(loadRegistered);
+});
+loadRegistered();
 
 loadCameras();
 loop();

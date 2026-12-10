@@ -158,6 +158,14 @@ td .sw{display:inline-block;margin-right:9px}
 .people li{display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;font-size:14px}
 .people li span{flex:1}
 .chip-ok{color:var(--lime)} .chip-bad{color:var(--red)}
+/* [patch-register] face-upload-css */
+.up-box{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.up-thumbs{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0 4px}
+.up-thumbs:empty{display:none}
+.up-thumbs figure{position:relative;width:64px;height:64px;margin:0}
+.up-thumbs img{width:64px;height:64px;border-radius:8px;object-fit:cover;border:1px solid var(--line);background:#000}
+.up-thumbs button{position:absolute;top:-6px;right:-6px;width:20px;height:20px;line-height:1;padding:0;border-radius:50%;cursor:pointer;font-size:13px;border:1px solid rgba(255,107,107,.6);background:#2a1214;color:#ffb3b3}
+.btn:disabled{opacity:.5;cursor:not-allowed}
 </style>
 </head>
 <body>
@@ -217,6 +225,19 @@ td .sw{display:inline-block;margin-right:9px}
         </div>
         <div class="bar"><div id="reg-fill"></div></div>
         <div class="hint" style="margin-top:8px">One person in frame. Look at the camera and turn your head slightly.</div>
+        <!-- [patch-register] face-upload-panel -->
+        <div class="up-box">
+          <div class="h" style="font-size:15px">Or register from photos <span id="up-state">0 / 3</span></div>
+          <div class="hint">Upload 1 to 3 clear photos of one person (face looking at the camera works best).</div>
+          <input type="file" id="up-files" accept="image/*" multiple hidden>
+          <div class="btnrow" style="margin-bottom:6px"><button class="btn" id="up-pick">Choose photos</button></div>
+          <div class="up-thumbs" id="up-thumbs"></div>
+          <div class="row-in">
+            <input id="up-name" aria-label="Name for the uploaded photos" placeholder="Full name" maxlength="30" autocomplete="off">
+            <button class="btn go" id="up-btn" style="padding:9px 16px" disabled>Register from photos</button>
+          </div>
+          <div class="hint" id="up-msg" aria-live="polite" style="min-height:16px"></div>
+        </div>
       </div>
 
       <div class="blk">
@@ -497,6 +518,73 @@ $('mic-btn').addEventListener('click', () => { voiceEnabled = true; eel.set_voic
 const sendCmd = () => { runCommand($('cmd-input').value); $('cmd-input').value = ''; };
 $('cmd-btn').addEventListener('click', sendCmd);
 $('cmd-input').addEventListener('keydown', e => { if (e.key === 'Enter') sendCmd(); });
+
+/* [patch-register] face-upload-script */
+const UP_MAX = 3;
+let upFiles = [];                                   // [{file, url}]
+function upRender() {
+  $('up-thumbs').innerHTML = upFiles.map((f, i) =>
+    `<figure><img alt="Photo ${i + 1}" src="${f.url}"><button type="button" data-up-del="${i}" aria-label="Remove photo ${i + 1}">×</button></figure>`).join('');
+  $('up-state').innerText = upFiles.length + ' / ' + UP_MAX;
+  $('up-btn').disabled = upFiles.length === 0;
+}
+function upMsg(text, good) {
+  $('up-msg').innerText = text;
+  $('up-msg').style.color = good === undefined ? '' : good ? 'var(--lime)' : '#ffb3b3';
+}
+function upAdd(files) {
+  let skipped = 0;
+  for (const file of files) {
+    if (!file.type.startsWith('image/')) { skipped++; continue; }
+    if (upFiles.length >= UP_MAX) { upMsg('Only ' + UP_MAX + ' photos can be used. Remove one to add another.', false); break; }
+    upFiles.push({ file, url: URL.createObjectURL(file) });
+  }
+  if (skipped) upMsg(skipped + ' file(s) skipped: not an image.', false);
+  upRender();
+}
+/* shrink in the browser first: phone photos are several MB and the face only needs ~1000 px */
+function upToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', 0.9));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(file.name + ' could not be opened (try a JPG or PNG)')); };
+    img.src = url;
+  });
+}
+async function upSubmit() {
+  const name = $('up-name').value.trim();
+  if (!name) { upMsg('Type a name first.', false); $('up-name').focus(); return; }
+  if (!upFiles.length) { upMsg('Choose 1 to 3 photos first.', false); return; }
+  $('up-btn').disabled = true; $('up-pick').disabled = true;
+  upMsg('Analysing ' + upFiles.length + ' photo(s)…');
+  try {
+    const images = [];
+    for (const f of upFiles) images.push(await upToDataUrl(f.file));
+    const r = await eel.register_face_from_images(name, images)();
+    upMsg([r.message].concat(r.notes || []).join(' '), r.ok);
+    if (r.ok) {
+      upFiles.forEach(f => URL.revokeObjectURL(f.url));
+      upFiles = []; $('up-name').value = ''; upRender(); peopleVer = -1;
+    }
+  } catch (e) { upMsg('Could not register: ' + (e.message || e), false); }
+  $('up-pick').disabled = false; $('up-btn').disabled = upFiles.length === 0;
+}
+$('up-pick').addEventListener('click', () => $('up-files').click());
+$('up-files').addEventListener('change', e => { upMsg(''); upAdd([...e.target.files]); e.target.value = ''; });
+$('up-thumbs').addEventListener('click', e => {
+  const i = e.target.dataset && e.target.dataset.upDel;
+  if (i === undefined) return;
+  URL.revokeObjectURL(upFiles[+i].url); upFiles.splice(+i, 1); upMsg(''); upRender();
+});
+$('up-btn').addEventListener('click', upSubmit);
+$('up-name').addEventListener('keydown', e => { if (e.key === 'Enter') upSubmit(); });
 
 loadCameras();
 loop();

@@ -541,6 +541,7 @@ def get_frame(last_id=-1):
             "muted": state["muted"],
             "silenced": time.time() < state["silence_until"],
             "allowed": sorted(state["allowed"]),
+            "registered_ver": _reg_ver[0],   # [patch-register] register-items-version
             "voice": state["voice_status"],
             "heard": _drain_heard(),
         }
@@ -599,6 +600,80 @@ def silence(seconds=15):
 def test_buzzer():
     state["test_until"] = time.time() + 2
     return True
+
+
+# [patch-register] register-items-backend
+REGISTERED_FILE = os.path.join(HERE, "registered_items.json")
+registered = []                       # [{"id": 1, "name": "screwdriver", "time": "2025-01-31 14:05:09"}, ...]
+_reg_lock = threading.Lock()
+_reg_ver = [0]                        # bumped on every change so open pages know to reload the list
+
+
+def _load_registered():
+    try:
+        with open(REGISTERED_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        for it in data:
+            if isinstance(it, dict) and it.get("name"):
+                registered.append({"id": int(it.get("id", len(registered) + 1)),
+                                   "name": str(it["name"])[:40], "time": str(it.get("time", ""))})
+        print(f"[register] {len(registered)} manually registered item(s) loaded")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print("[register] could not read", REGISTERED_FILE, "-", e)
+
+
+def _save_registered():
+    tmp = REGISTERED_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(registered, fh, indent=2, ensure_ascii=False)
+    os.replace(tmp, REGISTERED_FILE)      # atomic: a power cut cannot leave a half-written file
+
+
+_load_registered()
+
+
+@eel.expose
+def register_item(name):
+    """Register a foreign object by name. It then shows up in the dashboard list."""
+    name = " ".join(str(name).split())[:40]
+    if not name:
+        return {"ok": False, "message": "Type the item's name first."}
+    with _reg_lock:
+        if any(it["name"].lower() == name.lower() for it in registered):
+            return {"ok": False, "message": f'"{name}" is already registered.'}
+        item = {"id": max([it["id"] for it in registered] + [0]) + 1, "name": name,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        registered.append(item)
+        try:
+            _save_registered()
+        except OSError as e:
+            registered.remove(item)
+            return {"ok": False, "message": f"Could not save: {e}"}
+        _reg_ver[0] += 1
+    return {"ok": True, "message": f'Registered "{name}".', "item": item}
+
+
+@eel.expose
+def list_registered():
+    with _reg_lock:
+        return sorted(registered, key=lambda it: it["id"], reverse=True)    # newest first
+
+
+@eel.expose
+def delete_registered(item_id):
+    with _reg_lock:
+        keep = [it for it in registered if it["id"] != int(item_id)]
+        removed = len(keep) != len(registered)
+        if removed:
+            registered[:] = keep
+            try:
+                _save_registered()
+            except OSError as e:
+                print("[register] could not save:", e)
+            _reg_ver[0] += 1
+    return removed
 
 
 # ------------------------------------------------------------------ THREAD 3: buzzer

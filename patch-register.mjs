@@ -1,0 +1,501 @@
+#!/usr/bin/env node
+/**
+ * patch-register.mjs - two new "register" features for Act9-10
+ *
+ *   Object_Detection
+ *     A "Manually registered items" panel on the dashboard. Type the name of a foreign
+ *     object, press Register, and it is listed (with date/time) in its own list.
+ *     Items are saved to Object_Detection/registered_items.json, so they survive restarts
+ *     and show up on every device that has the page open. Each item has a Remove button.
+ *
+ *   Facial_recog
+ *     "Or register from photos" inside the existing Register block. Pick 1-3 photos of one
+ *     person, type the name, press "Register from photos". Every photo is analysed with the
+ *     same YuNet + SFace models as the live camera and stored in the same face database.
+ *     The live-camera registration is untouched (this is an additional option).
+ *
+ * Usage (Node 18+), from the folder that contains Facial_recog/ and Object_Detection/:
+ *     node patch-register.mjs
+ *
+ * Safe to run more than once (already-patched parts are skipped). It does not need
+ * patch.mjs to have been run, and it does not download anything.
+ * Originals are saved once as app.py.pre-register.bak / index.html.pre-register.bak.
+ * To undo: copy each .pre-register.bak back over its file.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PY = "# [patch-register]";
+const HTML = "[patch-register]";
+
+const log = (...a) => console.log(...a);
+const ok = (m) => log(`  [ok]   ${m}`);
+const skip = (m) => log(`  [skip] ${m}`);
+const warn = (m) => log(`  [WARN] ${m}`);
+
+function findProjectRoot() {
+  const candidates = [process.cwd(), HERE, path.join(HERE, "Act9-10-main"), path.join(process.cwd(), "Act9-10-main")];
+  for (const c of candidates) {
+    if (fs.existsSync(path.join(c, "Object_Detection", "app.py")) || fs.existsSync(path.join(c, "Facial_recog", "app.py")))
+      return c;
+  }
+  return null;
+}
+
+/** Apply [description, fn(text) -> newText | "already" | null] steps. Backs the file up once. */
+function patchFile(file, steps) {
+  let text = fs.readFileSync(file, "utf8");
+  const original = text;
+  for (const [what, fn] of steps) {
+    const out = fn(text);
+    if (out === "already") skip(`${what} (already patched)`);
+    else if (out === null) warn(`${what}: expected code not found - not changed`);
+    else {
+      text = out;
+      ok(what);
+    }
+  }
+  if (text !== original) {
+    const bak = file + ".pre-register.bak";
+    if (!fs.existsSync(bak)) fs.writeFileSync(bak, original);
+    fs.writeFileSync(file, text);
+  }
+}
+
+/** Insert `block` right before the first match of `re`; one replacement, no $-pattern surprises. */
+function insertBefore(t, re, block) {
+  return re.test(t) ? t.replace(re, (m) => block + m) : null;
+}
+
+// =====================================================================================
+//  Object_Detection
+// =====================================================================================
+const OD_BACKEND = `${PY} register-items-backend
+REGISTERED_FILE = os.path.join(HERE, "registered_items.json")
+registered = []                       # [{"id": 1, "name": "screwdriver", "time": "2025-01-31 14:05:09"}, ...]
+_reg_lock = threading.Lock()
+_reg_ver = [0]                        # bumped on every change so open pages know to reload the list
+
+
+def _load_registered():
+    try:
+        with open(REGISTERED_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        for it in data:
+            if isinstance(it, dict) and it.get("name"):
+                registered.append({"id": int(it.get("id", len(registered) + 1)),
+                                   "name": str(it["name"])[:40], "time": str(it.get("time", ""))})
+        print(f"[register] {len(registered)} manually registered item(s) loaded")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print("[register] could not read", REGISTERED_FILE, "-", e)
+
+
+def _save_registered():
+    tmp = REGISTERED_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(registered, fh, indent=2, ensure_ascii=False)
+    os.replace(tmp, REGISTERED_FILE)      # atomic: a power cut cannot leave a half-written file
+
+
+_load_registered()
+
+
+@eel.expose
+def register_item(name):
+    """Register a foreign object by name. It then shows up in the dashboard list."""
+    name = " ".join(str(name).split())[:40]
+    if not name:
+        return {"ok": False, "message": "Type the item's name first."}
+    with _reg_lock:
+        if any(it["name"].lower() == name.lower() for it in registered):
+            return {"ok": False, "message": f'"{name}" is already registered.'}
+        item = {"id": max([it["id"] for it in registered] + [0]) + 1, "name": name,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        registered.append(item)
+        try:
+            _save_registered()
+        except OSError as e:
+            registered.remove(item)
+            return {"ok": False, "message": f"Could not save: {e}"}
+        _reg_ver[0] += 1
+    return {"ok": True, "message": f'Registered "{name}".', "item": item}
+
+
+@eel.expose
+def list_registered():
+    with _reg_lock:
+        return sorted(registered, key=lambda it: it["id"], reverse=True)    # newest first
+
+
+@eel.expose
+def delete_registered(item_id):
+    with _reg_lock:
+        keep = [it for it in registered if it["id"] != int(item_id)]
+        removed = len(keep) != len(registered)
+        if removed:
+            registered[:] = keep
+            try:
+                _save_registered()
+            except OSError as e:
+                print("[register] could not save:", e)
+            _reg_ver[0] += 1
+    return removed
+
+
+`;
+
+const OD_PANEL = `  <!-- ${HTML} register-items-panel -->
+  <section class="lower" style="grid-template-columns:1fr">
+    <div class="panel">
+      <div class="h">Manually registered items <span id="reg-count">0 registered</span></div>
+      <div class="hint">Found a foreign object? Type its name and register it. It is saved and listed here for everyone using the dashboard.</div>
+      <div class="row-in">
+        <input id="reg-item-input" aria-label="Foreign object name" placeholder="e.g. screwdriver, unknown bag" maxlength="40" autocomplete="off">
+        <button class="btn go" id="reg-item-btn" style="padding:9px 16px">Register</button>
+      </div>
+      <div class="hint" id="reg-item-msg" aria-live="polite" style="min-height:16px"></div>
+      <ul class="fo-list" id="reg-list" style="max-height:260px"><li class="empty" style="display:block;border:none;padding:0">No items registered yet.</li></ul>
+    </div>
+  </section>
+
+`;
+
+const OD_SCRIPT = `/* ${HTML} register-items-script */
+let regVer = -1;
+async function loadRegistered() {
+  try {
+    const list = await eel.list_registered()();
+    $('reg-count').innerText = list.length + ' registered';
+    $('reg-list').innerHTML = list.length ? list.map(it => \`
+      <li>
+        <div><span class="nm">\${esc(it.name)}</span> <span class="meta">\${esc(it.time)}</span></div>
+        <div class="fo-btns"><span class="tag verified">Foreign</span><button class="mini" data-reg-del="\${it.id}">Remove</button></div>
+      </li>\`).join('') : '<li class="empty" style="display:block;border:none;padding:0">No items registered yet.</li>';
+  } catch (e) { console.error(e); }
+}
+async function registerItem() {
+  const input = $('reg-item-input'), msg = $('reg-item-msg');
+  const name = input.value.trim();
+  if (!name) { msg.innerText = "Type the item's name first."; input.focus(); return; }
+  $('reg-item-btn').disabled = true;
+  try {
+    const r = await eel.register_item(name)();
+    msg.innerText = r.message;
+    msg.style.color = r.ok ? 'var(--lime)' : '#ffb3b3';
+    if (r.ok) { input.value = ''; regVer = -1; loadRegistered(); }
+  } catch (e) { msg.innerText = 'Could not register: ' + e; msg.style.color = '#ffb3b3'; }
+  $('reg-item-btn').disabled = false;
+}
+$('reg-item-btn').addEventListener('click', registerItem);
+$('reg-item-input').addEventListener('keydown', e => { if (e.key === 'Enter') registerItem(); });
+$('reg-list').addEventListener('click', e => {
+  const id = e.target.dataset && e.target.dataset.regDel;
+  if (id && confirm('Remove this registered item?')) eel.delete_registered(+id)().then(loadRegistered);
+});
+loadRegistered();
+
+`;
+
+// =====================================================================================
+//  Facial_recog
+// =====================================================================================
+const FR_BACKEND = `${PY} face-upload-backend
+UPLOAD_MAX_IMAGES = 3
+UPLOAD_MAX_SIDE = 1280                # bigger photos are shrunk first (faster, same accuracy)
+UPLOAD_MIN_FACE = 60                  # px; smaller faces are too blurry to recognise
+_up_lock = threading.Lock()           # uploads use their own detector/recognizer so they never
+_up_rec = None                        # disturb the live camera thread
+
+
+def _decode_upload(data):
+    s = str(data)
+    if s.startswith("data:") and "," in s[:200]:
+        s = s.split(",", 1)[1]
+    raw = base64.b64decode(s)
+    return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+
+
+@eel.expose
+def register_face_from_images(name, images):
+    """Register a person from 1-3 uploaded photos (base64 / data-URL strings)."""
+    global _up_rec
+    name = safe_name(name)
+    if not name:
+        return {"ok": False, "message": "Type a name first (letters, numbers, spaces).", "notes": []}
+    if not isinstance(images, (list, tuple)) or not images:
+        return {"ok": False, "message": "Choose 1 to 3 photos first.", "notes": []}
+    images = list(images)[:UPLOAD_MAX_IMAGES]
+
+    feats, notes, thumb, thumb_score = [], [], None, -1.0
+    with _up_lock:
+        if _up_rec is None:
+            _up_rec = cv2.FaceRecognizerSF.create(REC_MODEL, "")
+        for i, data in enumerate(images, 1):
+            try:
+                img = _decode_upload(data)
+            except Exception:
+                img = None
+            if img is None or img.size == 0:
+                notes.append(f"Photo {i}: could not be read as an image.")
+                continue
+            h, w = img.shape[:2]
+            sc = UPLOAD_MAX_SIDE / max(h, w)
+            if sc < 1:
+                img = cv2.resize(img, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_AREA)
+                h, w = img.shape[:2]
+            det = cv2.FaceDetectorYN.create(DET_MODEL, "", (w, h), 0.8, 0.3, 500)
+            _, faces = det.detect(img)
+            if faces is None or len(faces) == 0:             # second try, more forgiving
+                det.setScoreThreshold(0.6)
+                _, faces = det.detect(img)
+            if faces is None or len(faces) == 0:
+                notes.append(f"Photo {i}: no face found.")
+                continue
+            faces = sorted(faces, key=lambda f: float(f[2]) * float(f[3]), reverse=True)
+            f = faces[0]
+            if min(f[2], f[3]) < UPLOAD_MIN_FACE:
+                notes.append(f"Photo {i}: the face is too small. Use a closer photo.")
+                continue
+            if len(faces) > 1:
+                notes.append(f"Photo {i}: several faces found, the largest one was used.")
+            aligned = _up_rec.alignCrop(img, f)
+            feat = _up_rec.feature(aligned).reshape(-1).astype(np.float32)
+            who, sim = identify(feat)
+            if who not in ("Unknown", name):
+                notes.append(f"Photo {i}: looks like {who}, who is already registered.")
+            feats.append(feat)
+            if float(f[14]) > thumb_score:                    # keep the most confident face as the thumbnail
+                thumb, thumb_score = aligned, float(f[14])
+
+    if not feats:
+        return {"ok": False, "message": "No usable face in the photos. Use clear, front-facing photos of one person.",
+                "notes": notes}
+
+    arr = np.vstack(feats).astype(np.float32)
+    with db_lock:
+        if name in db:
+            arr = np.vstack([db[name], arr])[-MAX_SAMPLES:]
+        db[name] = arr
+    os.makedirs(FACES_DIR, exist_ok=True)
+    np.save(fpath(name, ".npy"), arr)
+    cv2.imwrite(fpath(name, ".jpg"), thumb)
+    state["people_ver"] += 1
+    notes_q.put(f"Registered {name} from {len(feats)} photo(s).")
+    msg = f"Registered {name} from {len(feats)} of {len(images)} photo(s)."
+    return {"ok": True, "message": msg, "used": len(feats), "total": len(images), "notes": notes}
+
+
+`;
+
+const FR_CSS = `/* ${HTML} face-upload-css */
+.up-box{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.up-thumbs{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0 4px}
+.up-thumbs:empty{display:none}
+.up-thumbs figure{position:relative;width:64px;height:64px;margin:0}
+.up-thumbs img{width:64px;height:64px;border-radius:8px;object-fit:cover;border:1px solid var(--line);background:#000}
+.up-thumbs button{position:absolute;top:-6px;right:-6px;width:20px;height:20px;line-height:1;padding:0;border-radius:50%;cursor:pointer;font-size:13px;border:1px solid rgba(255,107,107,.6);background:#2a1214;color:#ffb3b3}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+`;
+
+const FR_PANEL = `
+        <!-- ${HTML} face-upload-panel -->
+        <div class="up-box">
+          <div class="h" style="font-size:15px">Or register from photos <span id="up-state">0 / 3</span></div>
+          <div class="hint">Upload 1 to 3 clear photos of one person (face looking at the camera works best).</div>
+          <input type="file" id="up-files" accept="image/*" multiple hidden>
+          <div class="btnrow" style="margin-bottom:6px"><button class="btn" id="up-pick">Choose photos</button></div>
+          <div class="up-thumbs" id="up-thumbs"></div>
+          <div class="row-in">
+            <input id="up-name" aria-label="Name for the uploaded photos" placeholder="Full name" maxlength="30" autocomplete="off">
+            <button class="btn go" id="up-btn" style="padding:9px 16px" disabled>Register from photos</button>
+          </div>
+          <div class="hint" id="up-msg" aria-live="polite" style="min-height:16px"></div>
+        </div>`;
+
+const FR_SCRIPT = `/* ${HTML} face-upload-script */
+const UP_MAX = 3;
+let upFiles = [];                                   // [{file, url}]
+function upRender() {
+  $('up-thumbs').innerHTML = upFiles.map((f, i) =>
+    \`<figure><img alt="Photo \${i + 1}" src="\${f.url}"><button type="button" data-up-del="\${i}" aria-label="Remove photo \${i + 1}">×</button></figure>\`).join('');
+  $('up-state').innerText = upFiles.length + ' / ' + UP_MAX;
+  $('up-btn').disabled = upFiles.length === 0;
+}
+function upMsg(text, good) {
+  $('up-msg').innerText = text;
+  $('up-msg').style.color = good === undefined ? '' : good ? 'var(--lime)' : '#ffb3b3';
+}
+function upAdd(files) {
+  let skipped = 0;
+  for (const file of files) {
+    if (!file.type.startsWith('image/')) { skipped++; continue; }
+    if (upFiles.length >= UP_MAX) { upMsg('Only ' + UP_MAX + ' photos can be used. Remove one to add another.', false); break; }
+    upFiles.push({ file, url: URL.createObjectURL(file) });
+  }
+  if (skipped) upMsg(skipped + ' file(s) skipped: not an image.', false);
+  upRender();
+}
+/* shrink in the browser first: phone photos are several MB and the face only needs ~1000 px */
+function upToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', 0.9));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(file.name + ' could not be opened (try a JPG or PNG)')); };
+    img.src = url;
+  });
+}
+async function upSubmit() {
+  const name = $('up-name').value.trim();
+  if (!name) { upMsg('Type a name first.', false); $('up-name').focus(); return; }
+  if (!upFiles.length) { upMsg('Choose 1 to 3 photos first.', false); return; }
+  $('up-btn').disabled = true; $('up-pick').disabled = true;
+  upMsg('Analysing ' + upFiles.length + ' photo(s)…');
+  try {
+    const images = [];
+    for (const f of upFiles) images.push(await upToDataUrl(f.file));
+    const r = await eel.register_face_from_images(name, images)();
+    upMsg([r.message].concat(r.notes || []).join(' '), r.ok);
+    if (r.ok) {
+      upFiles.forEach(f => URL.revokeObjectURL(f.url));
+      upFiles = []; $('up-name').value = ''; upRender(); peopleVer = -1;
+    }
+  } catch (e) { upMsg('Could not register: ' + (e.message || e), false); }
+  $('up-pick').disabled = false; $('up-btn').disabled = upFiles.length === 0;
+}
+$('up-pick').addEventListener('click', () => $('up-files').click());
+$('up-files').addEventListener('change', e => { upMsg(''); upAdd([...e.target.files]); e.target.value = ''; });
+$('up-thumbs').addEventListener('click', e => {
+  const i = e.target.dataset && e.target.dataset.upDel;
+  if (i === undefined) return;
+  URL.revokeObjectURL(upFiles[+i].url); upFiles.splice(+i, 1); upMsg(''); upRender();
+});
+$('up-btn').addEventListener('click', upSubmit);
+$('up-name').addEventListener('keydown', e => { if (e.key === 'Enter') upSubmit(); });
+
+`;
+
+// =====================================================================================
+//  main
+// =====================================================================================
+const root = findProjectRoot();
+if (!root) {
+  console.error("Could not find Object_Detection/ or Facial_recog/. Run this from the folder that contains them:\n  node patch-register.mjs");
+  process.exit(1);
+}
+log(`Project folder: ${root}\n`);
+
+// ---- Object_Detection
+const od = path.join(root, "Object_Detection");
+if (fs.existsSync(path.join(od, "app.py"))) {
+  log("Object_Detection  (register a foreign item by name)");
+  patchFile(path.join(od, "app.py"), [
+    [
+      "backend: register_item / list_registered / delete_registered (saved to registered_items.json)",
+      (t) => {
+        if (t.includes(`${PY} register-items-backend`)) return "already";
+        return insertBefore(t, /# -+ THREAD 3: buzzer\n/, OD_BACKEND);
+      },
+    ],
+    [
+      "page is told when the list changes (works on every connected device)",
+      (t) => {
+        if (t.includes(`${PY} register-items-version`)) return "already";
+        const old = '"allowed": sorted(state["allowed"]),';
+        if (!t.includes(old)) return null;
+        return t.replace(old, () => `${old}\n            "registered_ver": _reg_ver[0],   ${PY} register-items-version`);
+      },
+    ],
+  ]);
+  const html = path.join(od, "web", "index.html");
+  if (fs.existsSync(html)) {
+    patchFile(html, [
+      [
+        'dashboard panel "Manually registered items"',
+        (t) => {
+          if (t.includes(`${HTML} register-items-panel`)) return "already";
+          return insertBefore(t, /  <footer class="foot">/, OD_PANEL);
+        },
+      ],
+      [
+        "script: register form, list and remove button",
+        (t) => {
+          if (t.includes(`${HTML} register-items-script`)) return "already";
+          return insertBefore(t, /loadCameras\(\);\nloop\(\);\n<\/script>/, OD_SCRIPT);
+        },
+      ],
+      [
+        "keep the list in sync with the server",
+        (t) => {
+          if (t.includes(`${HTML} register-items-hook`)) return "already";
+          const old = "function render(d) {\n";
+          if (!t.includes(old)) return null;
+          return t.replace(
+            old,
+            () => `${old}  if (d.registered_ver !== undefined && d.registered_ver !== regVer) { regVer = d.registered_ver; loadRegistered(); } /* ${HTML} register-items-hook */\n`
+          );
+        },
+      ],
+    ]);
+  } else warn("Object_Detection/web/index.html not found");
+  log("");
+}
+
+// ---- Facial_recog
+const fr = path.join(root, "Facial_recog");
+if (fs.existsSync(path.join(fr, "app.py"))) {
+  log("Facial_recog  (register a face from 1-3 uploaded photos)");
+  patchFile(path.join(fr, "app.py"), [
+    [
+      "backend: register_face_from_images (YuNet + SFace, same database as the live camera)",
+      (t) => {
+        if (t.includes(`${PY} face-upload-backend`)) return "already";
+        return insertBefore(t, /@eel\.expose\ndef cancel_enroll\(\):/, FR_BACKEND);
+      },
+    ],
+  ]);
+  const html = path.join(fr, "web", "index.html");
+  if (fs.existsSync(html)) {
+    patchFile(html, [
+      [
+        "styles for the photo picker",
+        (t) => {
+          if (t.includes(`${HTML} face-upload-css`)) return "already";
+          return insertBefore(t, /<\/style>/, FR_CSS);
+        },
+      ],
+      [
+        'upload UI inside the "Register new face" block (live camera method is kept)',
+        (t) => {
+          if (t.includes(`${HTML} face-upload-panel`)) return "already";
+          // the hint line is the last thing in the block; the new UI goes between it and the block's closing </div>
+          const re = /(<div class="hint" style="margin-top:8px">One person in frame\.[^<]*<\/div>)(\n      <\/div>)/;
+          if (!re.test(t)) return null;
+          return t.replace(re, (m, hint, close) => hint + FR_PANEL + close);
+        },
+      ],
+      [
+        "script: choose / preview / remove photos and register",
+        (t) => {
+          if (t.includes(`${HTML} face-upload-script`)) return "already";
+          return insertBefore(t, /loadCameras\(\);\nloop\(\);\n<\/script>/, FR_SCRIPT);
+        },
+      ],
+    ]);
+  } else warn("Facial_recog/web/index.html not found");
+  log("");
+}
+
+log("Done. Restart the app you changed (one at a time):");
+log("  cd Object_Detection   (or Facial_recog)");
+log("  python app.py");

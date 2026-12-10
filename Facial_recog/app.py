@@ -443,6 +443,92 @@ def register_face(name):
     return f"Registering {name}. Look at the camera, only one face in view."
 
 
+# [patch-register] face-upload-backend
+UPLOAD_MAX_IMAGES = 3
+UPLOAD_MAX_SIDE = 1280                # bigger photos are shrunk first (faster, same accuracy)
+UPLOAD_MIN_FACE = 60                  # px; smaller faces are too blurry to recognise
+_up_lock = threading.Lock()           # uploads use their own detector/recognizer so they never
+_up_rec = None                        # disturb the live camera thread
+
+
+def _decode_upload(data):
+    s = str(data)
+    if s.startswith("data:") and "," in s[:200]:
+        s = s.split(",", 1)[1]
+    raw = base64.b64decode(s)
+    return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+
+
+@eel.expose
+def register_face_from_images(name, images):
+    """Register a person from 1-3 uploaded photos (base64 / data-URL strings)."""
+    global _up_rec
+    name = safe_name(name)
+    if not name:
+        return {"ok": False, "message": "Type a name first (letters, numbers, spaces).", "notes": []}
+    if not isinstance(images, (list, tuple)) or not images:
+        return {"ok": False, "message": "Choose 1 to 3 photos first.", "notes": []}
+    images = list(images)[:UPLOAD_MAX_IMAGES]
+
+    feats, notes, thumb, thumb_score = [], [], None, -1.0
+    with _up_lock:
+        if _up_rec is None:
+            _up_rec = cv2.FaceRecognizerSF.create(REC_MODEL, "")
+        for i, data in enumerate(images, 1):
+            try:
+                img = _decode_upload(data)
+            except Exception:
+                img = None
+            if img is None or img.size == 0:
+                notes.append(f"Photo {i}: could not be read as an image.")
+                continue
+            h, w = img.shape[:2]
+            sc = UPLOAD_MAX_SIDE / max(h, w)
+            if sc < 1:
+                img = cv2.resize(img, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_AREA)
+                h, w = img.shape[:2]
+            det = cv2.FaceDetectorYN.create(DET_MODEL, "", (w, h), 0.8, 0.3, 500)
+            _, faces = det.detect(img)
+            if faces is None or len(faces) == 0:             # second try, more forgiving
+                det.setScoreThreshold(0.6)
+                _, faces = det.detect(img)
+            if faces is None or len(faces) == 0:
+                notes.append(f"Photo {i}: no face found.")
+                continue
+            faces = sorted(faces, key=lambda f: float(f[2]) * float(f[3]), reverse=True)
+            f = faces[0]
+            if min(f[2], f[3]) < UPLOAD_MIN_FACE:
+                notes.append(f"Photo {i}: the face is too small. Use a closer photo.")
+                continue
+            if len(faces) > 1:
+                notes.append(f"Photo {i}: several faces found, the largest one was used.")
+            aligned = _up_rec.alignCrop(img, f)
+            feat = _up_rec.feature(aligned).reshape(-1).astype(np.float32)
+            who, sim = identify(feat)
+            if who not in ("Unknown", name):
+                notes.append(f"Photo {i}: looks like {who}, who is already registered.")
+            feats.append(feat)
+            if float(f[14]) > thumb_score:                    # keep the most confident face as the thumbnail
+                thumb, thumb_score = aligned, float(f[14])
+
+    if not feats:
+        return {"ok": False, "message": "No usable face in the photos. Use clear, front-facing photos of one person.",
+                "notes": notes}
+
+    arr = np.vstack(feats).astype(np.float32)
+    with db_lock:
+        if name in db:
+            arr = np.vstack([db[name], arr])[-MAX_SAMPLES:]
+        db[name] = arr
+    os.makedirs(FACES_DIR, exist_ok=True)
+    np.save(fpath(name, ".npy"), arr)
+    cv2.imwrite(fpath(name, ".jpg"), thumb)
+    state["people_ver"] += 1
+    notes_q.put(f"Registered {name} from {len(feats)} photo(s).")
+    msg = f"Registered {name} from {len(feats)} of {len(images)} photo(s)."
+    return {"ok": True, "message": msg, "used": len(feats), "total": len(images), "notes": notes}
+
+
 @eel.expose
 def cancel_enroll():
     state["enroll"] = None
