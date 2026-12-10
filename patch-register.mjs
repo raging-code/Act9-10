@@ -399,7 +399,7 @@ UNKNOWN_LABEL = "unknown object"
 UNKNOWN_COLOUR_DIFF = 40        # colour change (0-255, strongest of B/G/R) that counts as "different from the empty scene"
 UNKNOWN_MIN_FRAC = 0.004        # a changed area must cover at least 0.4% of the frame (a coin is ~1%)
 UNKNOWN_COVERED = 0.4           # ignore it if a recognised object (bottle, phone...) already covers this much of it
-UNKNOWN_SKIN = True             # near a person: hands, arms and faces are not "objects"
+UNKNOWN_CHROMA = 25             # in front of a person only clearly COLOURFUL objects count (raise if you still get false boxes)
 BG_FRAMES = 15                  # frames averaged to learn the empty scene
 _bg = {"img": None, "acc": None, "n": 0, "learning": False}
 
@@ -416,6 +416,9 @@ def _bg_status():
 def _with_unknown(frame, dets):
     """Recognised detections + red boxes for anything new that the model cannot name."""
     if _bg["learning"]:
+        if any(d["label"] == "person" for d in dets):    # never memorise a person as part of the scene
+            _bg.update(acc=None, n=0)
+            return dets
         g = _bg_prep(frame)
         _bg["acc"] = g if _bg["acc"] is None else _bg["acc"] + g
         _bg["n"] += 1
@@ -446,33 +449,30 @@ def _blob_boxes(mask):
 
 
 def _beside_people(fg, cur, people, k):
-    """Part of the change mask that is near a person: remove skin and the body itself, keep what is held."""
+    """Inside a person's box shape and brightness are unreliable (face, folds, shadows), so only keep
+    changes whose COLOUR is clearly unlike both their skin and their clothes."""
     ch, cw = fg.shape
     inside = np.zeros_like(fg)
     zone = np.zeros_like(fg)
     ycc = cv2.cvtColor(np.clip(cur, 0, 255).astype(np.uint8), cv2.COLOR_BGR2YCrCb)
-    skin = cv2.dilate(cv2.inRange(ycc, (0, 133, 77), (255, 173, 127)), np.ones((5, 5), np.uint8))
+    chroma = ycc[:, :, 1:].astype(np.float32)                                # colour only, ignores shading
+    colourful = np.linalg.norm(chroma - 128, axis=2) > UNKNOWN_CHROMA
+    skin = cv2.inRange(ycc, (0, 133, 77), (255, 173, 127)) > 0
     for (x1, y1, x2, y2) in people:
-        mx, my = int((x2 - x1) * 0.2 / k), int((y2 - y1) * 0.2 / k)          # people's arms stick out of the box
+        mx, my = int((x2 - x1) * 0.1 / k), int((y2 - y1) * 0.1 / k)
         X1, Y1 = max(int(x1 / k) - mx, 0), max(int(y1 / k) - my, 0)
         X2, Y2 = min(int(x2 / k) + mx, cw), min(int(y2 / k) + my, ch)
         if X2 - X1 < 4 or Y2 - Y1 < 4:
             continue
         zone[Y1:Y2, X1:X2] = 255
-        sub = fg[Y1:Y2, X1:X2].copy()
-        if UNKNOWN_SKIN:
-            sub[skin[Y1:Y2, X1:X2] > 0] = 0
-        ks = int(np.clip(0.10 * (X2 - X1), 7, 51)) | 1                        # thicker than any held object
-        body = cv2.morphologyEx(sub, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks)))
-        rest = cv2.bitwise_and(sub, cv2.bitwise_not(cv2.dilate(body, np.ones((5, 5), np.uint8))))
-        if (body > 0).sum() > 50:                                             # sleeves etc. have the body's colour
-            region = cur[Y1:Y2, X1:X2]
-            col = np.median(region[body > 0], axis=0)
-            rest[np.abs(region - col).max(axis=2) < 45] = 0
-        head = int(y1 / k + 0.2 * (y2 - y1) / k) - Y1                          # top 20% of the person = hair, not an object
-        if head > 0:
-            rest[:head, :] = 0
-        inside[Y1:Y2, X1:X2] = np.maximum(inside[Y1:Y2, X1:X2], rest)
+        c, changed = chroma[Y1:Y2, X1:X2], fg[Y1:Y2, X1:X2] > 0
+        keep = changed & colourful[Y1:Y2, X1:X2]
+        torso = changed.copy()
+        torso[:int(0.6 * (Y2 - Y1))] = False                                 # lower part of the box = clothes
+        for sample in (torso, changed & skin[Y1:Y2, X1:X2]):
+            if sample.sum() > 50:
+                keep &= np.linalg.norm(c - np.median(c[sample], axis=0), axis=2) > UNKNOWN_CHROMA
+        inside[Y1:Y2, X1:X2] = np.maximum(inside[Y1:Y2, X1:X2], keep.astype(np.uint8) * 255)
     return inside, zone
 
 
@@ -483,11 +483,17 @@ def unknown_blobs(frame, dets):
     if cur.shape != ref.shape:                       # camera / resolution changed: scene must be re-learned
         return []
     diff = cur - ref
-    diff = np.abs(diff - np.median(diff[::2, ::2].reshape(-1, 3), axis=0))   # ignore a global brightness shift
-    fg = (diff.max(axis=2) > UNKNOWN_COLOUR_DIFF).astype(np.uint8) * 255
-    if fg.mean() / 255.0 > 0.5:                      # most of the image changed: camera moved or lights flipped
-        return []
     people = [d["box"] for d in dets if d["label"] == "person"]
+    away = np.ones(diff.shape[:2], bool)             # pixels not covered by a person
+    for (x1, y1, x2, y2) in people:
+        away[max(int(y1 / k), 0):int(y2 / k), max(int(x1 / k), 0):int(x2 / k)] = False
+    enough = away.mean() > 0.08                      # measure lighting on the background, not on the person
+    if enough:
+        diff = diff - np.median(diff[away], axis=0)
+    diff = np.abs(diff)
+    fg = (diff.max(axis=2) > UNKNOWN_COLOUR_DIFF).astype(np.uint8) * 255
+    if enough and (fg[away] > 0).mean() > 0.5:                     # most of the image changed: camera moved or lights flipped
+        return []
     named = [d["box"] for d in dets if d["label"] != "person"]
     if people:
         inside, zone = _beside_people(fg, cur, people, k)
@@ -673,7 +679,15 @@ if (fs.existsSync(path.join(od, "app.py"))) {
     [
       "unknown objects v3: objects held in front of a person (skin and body ignored)",
       (t) => {
-        if (t.includes("UNKNOWN_SKIN")) return "already";
+        if (t.includes("UNKNOWN_SKIN") || t.includes("UNKNOWN_CHROMA")) return "already";
+        const re = /# \[patch-register\] unknown-objects\n[\s\S]*?(?=@eel\.expose\ndef learn_background)/;
+        return re.test(t) ? t.replace(re, () => OD_UNKNOWN_CORE) : null;
+      },
+    ],
+    [
+      "unknown objects v4: no false boxes on your face/shirt + learn only when nobody is in view",
+      (t) => {
+        if (t.includes("UNKNOWN_CHROMA")) return "already";
         const re = /# \[patch-register\] unknown-objects\n[\s\S]*?(?=@eel\.expose\ndef learn_background)/;
         return re.test(t) ? t.replace(re, () => OD_UNKNOWN_CORE) : null;
       },
@@ -753,6 +767,14 @@ if (fs.existsSync(path.join(od, "app.py"))) {
         },
       ],
       [
+        "page shows the learning status",
+        (t) => {
+          if (t.includes(`${HTML} unknown-objects-hook`)) return "already";
+          const old = "function render(d) {\n";
+          return t.includes(old) ? t.replace(old, () => `${old}  updateBg(d.bg); /* ${HTML} unknown-objects-hook */\n`) : null;
+        },
+      ],
+      [
         "page updates the new button + badge",
         (t) => {
           if (t.includes("updateBgTop(d.bg)")) return "already";
@@ -784,11 +806,12 @@ if (fs.existsSync(path.join(od, "app.py"))) {
         },
       ],
       [
-        "page shows the learning status",
+        "panel text follows the status (no more stuck 'Learning...')",
         (t) => {
-          if (t.includes(`${HTML} unknown-objects-hook`)) return "already";
-          const old = "function render(d) {\n";
-          return t.includes(old) ? t.replace(old, () => `${old}  updateBg(d.bg); /* ${HTML} unknown-objects-hook */\n`) : null;
+          if (t.includes("[patch-register] unknown-hint-sync")) return "already";
+          const old = "  top.disabled = st === 'learning';\n";
+          if (!t.includes(old)) return null;
+          return t.replace(old, () => old + "  $('bg-hint-top').innerText = st === 'ready' ? 'Empty scene learned. Re-learn if you move the camera.' /* [patch-register] unknown-hint-sync */\n    : st === 'learning' ? 'Step out of view. Learning starts once nobody is in the picture.'\n    : 'Press the button, then step out of view. Anything new the model cannot name gets a red box.';\n");
         },
       ],
       [

@@ -636,6 +636,9 @@ function updateBgTop(st) {
   $('bg-state').style.color = st === 'ready' ? 'var(--lime)' : '';
   top.innerText = st === 'learning' ? 'Learning… keep the view empty' : st === 'ready' ? 'Re-learn empty scene' : 'Learn empty scene';
   top.disabled = st === 'learning';
+  $('bg-hint-top').innerText = st === 'ready' ? 'Empty scene learned. Re-learn if you move the camera.' /* [patch-register] unknown-hint-sync */
+    : st === 'learning' ? 'Step out of view. Learning starts once nobody is in the picture.'
+    : 'Press the button, then step out of view. Anything new the model cannot name gets a red box.';
   hud.innerText = st === 'ready' ? 'Unknown-object detection ON'
     : st === 'learning' ? 'Learning the empty scene… keep the view clear'
     : 'Unknown-object detection OFF: press "Learn empty scene"';
