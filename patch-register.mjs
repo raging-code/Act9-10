@@ -14,6 +14,13 @@
  *     same YuNet + SFace models as the live camera and stored in the same face database.
  *     The live-camera registration is untouched (this is an additional option).
  *
+ *   Object_Detection - unknown objects
+ *     The COCO model only knows 80 object types, so a paintbrush, a loose part, a bag... was
+ *     invisible (never boxed, never "foreign"). A "Learn empty scene" button memorises the empty
+ *     view; afterwards anything new that the model cannot name is boxed in red as "unknown object",
+ *     listed for verification and sounds the buzzer. Pending items get a "Register" button so
+ *     you can type a name for them.
+ *
  * Usage (Node 18+), from the folder that contains Facial_recog/ and Object_Detection/:
  *     node patch-register.mjs
  *
@@ -385,6 +392,123 @@ $('up-name').addEventListener('keydown', e => { if (e.key === 'Enter') upSubmit(
 
 `;
 
+
+// ---------------------------------------------------------------- unknown objects (Object_Detection)
+const OD_UNKNOWN = `${PY} unknown-objects
+UNKNOWN_LABEL = "unknown object"
+UNKNOWN_DIFF = 35               # grey-level change (0-255) that counts as "different from the empty scene"
+UNKNOWN_MIN_FRAC = 0.012        # a changed area must cover at least 1.2% of the frame
+UNKNOWN_COVERED = 0.4           # ignore it if a recognised object already covers this much of it
+BG_FRAMES = 15                  # frames averaged to learn the empty scene
+_bg = {"img": None, "acc": None, "n": 0, "learning": False}
+
+
+def _bg_prep(frame):
+    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(g, (21, 21), 0).astype(np.float32)
+
+
+def _bg_status():
+    return "learning" if _bg["learning"] else ("ready" if _bg["img"] is not None else "none")
+
+
+def _with_unknown(frame, dets):
+    """Recognised detections + red boxes for anything new that the model cannot name."""
+    if _bg["learning"]:
+        g = _bg_prep(frame)
+        _bg["acc"] = g if _bg["acc"] is None else _bg["acc"] + g
+        _bg["n"] += 1
+        if _bg["n"] >= BG_FRAMES:
+            _bg["img"] = _bg["acc"] / _bg["n"]
+            _bg["learning"] = False
+            print("[unknown] empty scene learned")
+        return dets
+    if _bg["img"] is None:
+        return dets
+    try:
+        return dets + unknown_blobs(frame, dets)
+    except Exception as e:
+        print("Unknown-object error:", repr(e))
+        return dets
+
+
+def unknown_blobs(frame, dets):
+    h, w = frame.shape[:2]
+    cur, ref = _bg_prep(frame), _bg["img"]
+    if cur.shape != ref.shape:                      # camera / resolution changed: scene must be re-learned
+        return []
+    diff = cur - ref
+    diff = np.abs(diff - np.median(diff))           # ignore a global brightness shift (auto exposure)
+    mask = (diff > UNKNOWN_DIFF).astype(np.uint8) * 255
+    if mask.mean() / 255.0 > 0.5:                   # most of the image changed: camera moved or lights flipped
+        return []
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    for c in cnts:
+        x, y, bw, bh = cv2.boundingRect(c)
+        area = bw * bh
+        if area < UNKNOWN_MIN_FRAC * w * h:
+            continue
+        covered = 0
+        for d in dets:                              # something the model already named (e.g. a person)
+            x1, y1, x2, y2 = d["box"]
+            ix = max(0, min(x + bw, x2) - max(x, x1))
+            iy = max(0, min(y + bh, y2) - max(y, y1))
+            covered = max(covered, ix * iy / float(area))
+        if covered >= UNKNOWN_COVERED:
+            continue
+        out.append({"label": UNKNOWN_LABEL, "conf": round(float(cv2.contourArea(c)) / area, 2), "cls": -1,
+                    "foreign": True, "box": (int(x), int(y), int(x + bw), int(y + bh))})
+    return out
+
+
+@eel.expose
+def learn_background():
+    """Memorise the empty scene (keep the camera view free of the things you want to catch)."""
+    if not state["detect"]:
+        return "Resume detection first."
+    _bg.update(img=None, acc=None, n=0, learning=True)
+    return "Learning the empty scene. Keep the view clear for a moment."
+
+
+@eel.expose
+def forget_background():
+    _bg.update(img=None, acc=None, n=0, learning=False)
+    return True
+
+
+`;
+
+const OD_UNKNOWN_BTN = `<button class="btn" id="bg-btn">Learn empty scene</button>
+        <div class="hint" id="bg-hint" style="flex-basis:100%;margin:0">Unknown objects: point the camera at the empty area and press Learn empty scene. Anything new that the model cannot name is then boxed in red.</div>`;
+
+const OD_UNKNOWN_SCRIPT = `/* ${HTML} unknown-objects-script */
+function updateBg(st) {
+  const b = $('bg-btn');
+  if (!b || st === undefined) return;
+  b.innerText = st === 'learning' ? 'Learning… keep the view empty' : st === 'ready' ? 'Re-learn empty scene' : 'Learn empty scene';
+  b.disabled = st === 'learning';
+  $('bg-hint').innerText = st === 'ready'
+    ? 'Empty scene learned. New objects the model cannot name appear as "unknown object" (red box). Press Re-learn if you move the camera or the furniture.'
+    : st === 'learning' ? 'Learning the empty scene…'
+    : 'Unknown objects: point the camera at the empty area and press Learn empty scene. Anything new that the model cannot name is then boxed in red.';
+}
+$('bg-btn').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint').innerText = m; }));
+function registerEvent(id) {
+  const e = events.find(v => v.id === id);
+  if (!e) return;
+  const name = prompt('Name this foreign object:', e.label === 'unknown object' ? '' : e.label);
+  if (!name || !name.trim()) return;
+  eel.register_item(name.trim())().then(r => {
+    botSay(r.message);
+    if (r.ok) resolveEvent(id, 'verified');
+  });
+}
+
+`;
+
 // =====================================================================================
 //  main
 // =====================================================================================
@@ -416,6 +540,33 @@ if (fs.existsSync(path.join(od, "app.py"))) {
         return t.replace(old, () => `${old}\n            "registered_ver": _reg_ver[0],   ${PY} register-items-version`);
       },
     ],
+    [
+      "unknown objects: learn the empty scene, box anything new the model cannot name",
+      (t) => {
+        if (t.includes(`${PY} unknown-objects`)) return "already";
+        return insertBefore(t, /# -+ THREAD 2: detect \+ encode\n/, OD_UNKNOWN);
+      },
+    ],
+    [
+      "unknown objects: use them in the detection loop",
+      (t) => {
+        if (t.includes(`${PY} unknown-use`)) return "already";
+        const a = 'confirm(detect(frame, state["conf"]), frame.shape[0] * frame.shape[1])';
+        const b = 'cached = detect(frame, state["conf"])';
+        if (t.includes(a)) return t.replace(a, () => 'confirm(_with_unknown(frame, detect(frame, state["conf"])), frame.shape[0] * frame.shape[1])').replace("# [patch.mjs] confirm-use", () => `# [patch.mjs] confirm-use ${PY} unknown-use`);
+        if (t.includes(b)) return t.replace(b, () => `cached = _with_unknown(frame, detect(frame, state["conf"]))  ${PY} unknown-use`);
+        return null;
+      },
+    ],
+    [
+      "unknown objects: send the learning status to the page",
+      (t) => {
+        if (t.includes(`${PY} unknown-status`)) return "already";
+        const re = /( +)("allowed": sorted\(state\["allowed"\]\),)/;
+        if (!re.test(t)) return null;
+        return t.replace(re, (m, sp, rest) => `${sp}"bg": _bg_status(),   ${PY} unknown-status\n${m}`);
+      },
+    ],
   ]);
   const html = path.join(od, "web", "index.html");
   if (fs.existsSync(html)) {
@@ -432,6 +583,37 @@ if (fs.existsSync(path.join(od, "app.py"))) {
         (t) => {
           if (t.includes(`${HTML} register-items-script`)) return "already";
           return insertBefore(t, /loadCameras\(\);\nloop\(\);\n<\/script>/, OD_SCRIPT);
+        },
+      ],
+      [
+        'button "Learn empty scene" in the Foreign object watch panel',
+        (t) => {
+          if (t.includes('id="bg-btn"')) return "already";
+          const old = '<button class="btn" id="test-btn">Test buzzer</button>';
+          return t.includes(old) ? t.replace(old, () => old + "\n        " + OD_UNKNOWN_BTN) : null;
+        },
+      ],
+      [
+        'script: bg button + "Register" on pending foreign objects',
+        (t) => {
+          if (t.includes(`${HTML} unknown-objects-script`)) return "already";
+          return insertBefore(t, /loadCameras\(\);\nloop\(\);\n<\/script>/, OD_UNKNOWN_SCRIPT);
+        },
+      ],
+      [
+        "pending items get a Register button",
+        (t) => {
+          if (t.includes("registerEvent(${e.id})")) return "already";
+          const old = "onclick=\"resolveEvent(${e.id},'dismissed')\">Dismiss</button>";
+          return t.includes(old) ? t.replace(old, () => old + "<button class=\"mini\" onclick=\"registerEvent(${e.id})\">Register</button>") : null;
+        },
+      ],
+      [
+        "page shows the learning status",
+        (t) => {
+          if (t.includes(`${HTML} unknown-objects-hook`)) return "already";
+          const old = "function render(d) {\n";
+          return t.includes(old) ? t.replace(old, () => `${old}  updateBg(d.bg); /* ${HTML} unknown-objects-hook */\n`) : null;
         },
       ],
       [

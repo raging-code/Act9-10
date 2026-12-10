@@ -461,6 +461,91 @@ def confirm(dets, frame_area):
                    for past in _hist) >= CONFIRM_HITS]
 
 
+# [patch-register] unknown-objects
+UNKNOWN_LABEL = "unknown object"
+UNKNOWN_DIFF = 35               # grey-level change (0-255) that counts as "different from the empty scene"
+UNKNOWN_MIN_FRAC = 0.012        # a changed area must cover at least 1.2% of the frame
+UNKNOWN_COVERED = 0.4           # ignore it if a recognised object already covers this much of it
+BG_FRAMES = 15                  # frames averaged to learn the empty scene
+_bg = {"img": None, "acc": None, "n": 0, "learning": False}
+
+
+def _bg_prep(frame):
+    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(g, (21, 21), 0).astype(np.float32)
+
+
+def _bg_status():
+    return "learning" if _bg["learning"] else ("ready" if _bg["img"] is not None else "none")
+
+
+def _with_unknown(frame, dets):
+    """Recognised detections + red boxes for anything new that the model cannot name."""
+    if _bg["learning"]:
+        g = _bg_prep(frame)
+        _bg["acc"] = g if _bg["acc"] is None else _bg["acc"] + g
+        _bg["n"] += 1
+        if _bg["n"] >= BG_FRAMES:
+            _bg["img"] = _bg["acc"] / _bg["n"]
+            _bg["learning"] = False
+            print("[unknown] empty scene learned")
+        return dets
+    if _bg["img"] is None:
+        return dets
+    try:
+        return dets + unknown_blobs(frame, dets)
+    except Exception as e:
+        print("Unknown-object error:", repr(e))
+        return dets
+
+
+def unknown_blobs(frame, dets):
+    h, w = frame.shape[:2]
+    cur, ref = _bg_prep(frame), _bg["img"]
+    if cur.shape != ref.shape:                      # camera / resolution changed: scene must be re-learned
+        return []
+    diff = cur - ref
+    diff = np.abs(diff - np.median(diff))           # ignore a global brightness shift (auto exposure)
+    mask = (diff > UNKNOWN_DIFF).astype(np.uint8) * 255
+    if mask.mean() / 255.0 > 0.5:                   # most of the image changed: camera moved or lights flipped
+        return []
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    for c in cnts:
+        x, y, bw, bh = cv2.boundingRect(c)
+        area = bw * bh
+        if area < UNKNOWN_MIN_FRAC * w * h:
+            continue
+        covered = 0
+        for d in dets:                              # something the model already named (e.g. a person)
+            x1, y1, x2, y2 = d["box"]
+            ix = max(0, min(x + bw, x2) - max(x, x1))
+            iy = max(0, min(y + bh, y2) - max(y, y1))
+            covered = max(covered, ix * iy / float(area))
+        if covered >= UNKNOWN_COVERED:
+            continue
+        out.append({"label": UNKNOWN_LABEL, "conf": round(float(cv2.contourArea(c)) / area, 2), "cls": -1,
+                    "foreign": True, "box": (int(x), int(y), int(x + bw), int(y + bh))})
+    return out
+
+
+@eel.expose
+def learn_background():
+    """Memorise the empty scene (keep the camera view free of the things you want to catch)."""
+    if not state["detect"]:
+        return "Resume detection first."
+    _bg.update(img=None, acc=None, n=0, learning=True)
+    return "Learning the empty scene. Keep the view clear for a moment."
+
+
+@eel.expose
+def forget_background():
+    _bg.update(img=None, acc=None, n=0, learning=False)
+    return True
+
+
 # ------------------------------------------------------------------ THREAD 2: detect + encode
 def process_loop():
     last_seq, count, fps, last_t = -1, 0, 0.0, time.time()
@@ -478,7 +563,7 @@ def process_loop():
         if state["detect"]:
             if count % SKIP_FRAMES == 0:
                 try:
-                    cached = confirm(detect(frame, state["conf"]), frame.shape[0] * frame.shape[1])  # [patch.mjs] confirm-use
+                    cached = confirm(_with_unknown(frame, detect(frame, state["conf"])), frame.shape[0] * frame.shape[1])  # [patch.mjs] confirm-use # [patch-register] unknown-use
                 except Exception as e:
                     print("Detection error:", repr(e))
                     cached = []
@@ -540,6 +625,7 @@ def get_frame(last_id=-1):
             "alarm": state["alarm"],
             "muted": state["muted"],
             "silenced": time.time() < state["silence_until"],
+            "bg": _bg_status(),   # [patch-register] unknown-status
             "allowed": sorted(state["allowed"]),
             "registered_ver": _reg_ver[0],   # [patch-register] register-items-version
             "voice": state["voice_status"],

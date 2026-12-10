@@ -253,6 +253,8 @@ td .sw{display:inline-block;margin-right:9px}
       <div class="btnrow">
         <button class="btn" id="mute-btn">Mute buzzer</button>
         <button class="btn" id="test-btn">Test buzzer</button>
+        <button class="btn" id="bg-btn">Learn empty scene</button>
+        <div class="hint" id="bg-hint" style="flex-basis:100%;margin:0">Unknown objects: point the camera at the empty area and press Learn empty scene. Anything new that the model cannot name is then boxed in red.</div>
       </div>
       <div class="h" style="font-size:15px">Mini-Bot verification</div>
       <ul class="fo-list" id="fo-list"><li class="empty" style="display:block;border:none;padding:0">No foreign objects yet.</li></ul>
@@ -310,6 +312,7 @@ function setConnection(ok) {
 }
 
 function render(d) {
+  updateBg(d.bg); /* [patch-register] unknown-objects-hook */
   if (d.registered_ver !== undefined && d.registered_ver !== regVer) { regVer = d.registered_ver; loadRegistered(); } /* [patch-register] register-items-hook */
   if (d.image) {
     lastFrameImage = 'data:image/jpeg;base64,' + d.image;
@@ -462,7 +465,7 @@ function renderEvents() {
     <li>
       <div><span class="nm">${esc(e.label)}</span> <span class="meta">${e.time} · ${e.conf.toFixed(2)}</span></div>
       <div class="fo-btns">${e.status === 'pending'
-        ? `<button class="mini bad" onclick="resolveEvent(${e.id},'verified')">Confirm</button><button class="mini" onclick="resolveEvent(${e.id},'dismissed')">Dismiss</button>`
+        ? `<button class="mini bad" onclick="resolveEvent(${e.id},'verified')">Confirm</button><button class="mini" onclick="resolveEvent(${e.id},'dismissed')">Dismiss</button><button class="mini" onclick="registerEvent(${e.id})">Register</button>`
         : `<span class="tag ${e.status}">${e.status === 'verified' ? 'Verified foreign' : 'Dismissed'}</span>`}</div>
     </li>`).join('') : '<li class="empty" style="display:block;border:none;padding:0">No foreign objects yet.</li>';
 }
@@ -593,6 +596,29 @@ $('reg-list').addEventListener('click', e => {
   if (id && confirm('Remove this registered item?')) eel.delete_registered(+id)().then(loadRegistered);
 });
 loadRegistered();
+
+/* [patch-register] unknown-objects-script */
+function updateBg(st) {
+  const b = $('bg-btn');
+  if (!b || st === undefined) return;
+  b.innerText = st === 'learning' ? 'Learning… keep the view empty' : st === 'ready' ? 'Re-learn empty scene' : 'Learn empty scene';
+  b.disabled = st === 'learning';
+  $('bg-hint').innerText = st === 'ready'
+    ? 'Empty scene learned. New objects the model cannot name appear as "unknown object" (red box). Press Re-learn if you move the camera or the furniture.'
+    : st === 'learning' ? 'Learning the empty scene…'
+    : 'Unknown objects: point the camera at the empty area and press Learn empty scene. Anything new that the model cannot name is then boxed in red.';
+}
+$('bg-btn').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint').innerText = m; }));
+function registerEvent(id) {
+  const e = events.find(v => v.id === id);
+  if (!e) return;
+  const name = prompt('Name this foreign object:', e.label === 'unknown object' ? '' : e.label);
+  if (!name || !name.trim()) return;
+  eel.register_item(name.trim())().then(r => {
+    botSay(r.message);
+    if (r.ok) resolveEvent(id, 'verified');
+  });
+}
 
 loadCameras();
 loop();
