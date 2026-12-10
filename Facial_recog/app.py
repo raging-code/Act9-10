@@ -28,9 +28,7 @@ PACKAGES = [   # (import name(s), pip spec, required, optional check code)
     ("vosk", "vosk", False, None),                  # offline voice (optional)
     ("PIL", "pillow", False, None),                 # any image format (TIFF, ...)
     ("pillow_heif", "pillow-heif", False, None),  # HEIC photos
-    ("piper", "piper-tts", False, None),            # natural voice (Piper)
-    ("torch", "torch", False, None),                # Activity 8 voice (MMS-TTS)
-    ("transformers", "transformers", False, None),
+    ("piper_tts|piper", "piper-tts", False, None),            # natural voice (Piper)
 ]
 
 
@@ -943,6 +941,17 @@ PIPER_DIR = os.path.join(TTS_DIR, "piper")
 _piper = {"state": "loading", "error": "", "voice": None, "cache": {}}
 
 
+def _piper_import(name):                                    # [patch-piper-fix] new package name first, old one as fallback
+    for mod in ("piper_tts", "piper"):
+        try:
+            m = importlib.import_module(mod)
+        except ImportError:
+            continue
+        if hasattr(m, name):
+            return getattr(m, name)
+    raise ImportError("piper-tts is not installed (pip install piper-tts)")
+
+
 def _piper_urls():
     lang, *mid, quality = PIPER_VOICE.split("-")             # en_US-lessac-medium -> en_US, lessac, medium
     base = "https://huggingface.co/rhasspy/piper-voices/resolve/main/%s/%s/%s/%s/%s" % (
@@ -954,6 +963,14 @@ def _piper_download(model_path):
     import shutil
     import urllib.request
     os.makedirs(PIPER_DIR, exist_ok=True)
+    for leftover in os.listdir(PIPER_DIR):                   # [patch-piper-fix] half-downloaded files waste space
+        if leftover.endswith(".part"):
+            os.remove(os.path.join(PIPER_DIR, leftover))
+    if not (os.path.isfile(model_path) and os.path.isfile(model_path + ".json")):
+        free = shutil.disk_usage(PIPER_DIR).free
+        if free < 150 * 1024 * 1024:
+            raise OSError("not enough free disk space for the voice (%d MB free, 150 MB needed). "
+                          "Free some space on the Pi, then restart." % (free // (1024 * 1024)))
     for url, dest in zip(_piper_urls(), (model_path, model_path + ".json")):
         if os.path.isfile(dest) and os.path.getsize(dest) > 0:
             continue
@@ -965,7 +982,7 @@ def _piper_download(model_path):
 
 def _load_piper():
     try:
-        from piper import PiperVoice
+        PiperVoice = _piper_import("PiperVoice")
         model_path = os.path.join(PIPER_DIR, PIPER_VOICE + ".onnx")
         _piper_download(model_path)
         _piper["voice"] = PiperVoice.load(model_path)
@@ -995,7 +1012,7 @@ def _piper_synthesize(text):
         with wave.open(buf, "wb") as w:
             if hasattr(voice, "synthesize_wav"):             # piper-tts 1.3+
                 try:
-                    from piper import SynthesisConfig
+                    SynthesisConfig = _piper_import("SynthesisConfig")
                     voice.synthesize_wav(text, w, syn_config=SynthesisConfig(length_scale=PIPER_LENGTH))
                 except ImportError:
                     voice.synthesize_wav(text, w)
@@ -1022,7 +1039,7 @@ def _piper_tts(text):
 
 def _load_best_voice():
     _load_piper()
-    if _piper["voice"] is None:                              # fall back to the old MMS voice
+    if _piper["voice"] is None and os.environ.get("TTS_FALLBACK") == "mms":   # [patch-piper-fix] old voice only on request
         _load_voice()
 
 
@@ -1067,6 +1084,8 @@ def tts(text):
         return _piper_tts(text)
     if _piper["state"] == "loading":
         return {"ok": False, "message": "the natural voice is still loading."}
+    if _piper["state"] == "error" and _tts["state"] != "ready":
+        return {"ok": False, "message": "natural voice not available (" + _piper["error"] + ")"}
     if _tts["state"] != "ready":
         why = _tts["error"] if _tts["state"] == "error" else "the voice is still loading."
         return {"ok": False, "message": why}
