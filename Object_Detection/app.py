@@ -988,7 +988,11 @@ def mic_start():
         _vosk["model"] = VoskModel(d)
     _vosk["next"] += 1
     recs = _vosk["recs"]
-    recs[_vosk["next"]] = KaldiRecognizer(_vosk["model"], 16000, _grammar())
+    words = json.loads(_grammar())                            # [patch-voice] only words the model knows
+    known = getattr(_vosk["model"], "vosk_model_find_word", None)
+    if known:
+        words = [w for w in words if w == "[unk]" or known(w) >= 0]
+    recs[_vosk["next"]] = KaldiRecognizer(_vosk["model"], 16000, json.dumps(words))
     while len(recs) > 8:                                  # tabs closed without pressing Stop
         recs.pop(next(iter(recs)))
     return {"ok": True, "id": _vosk["next"]}
@@ -996,17 +1000,32 @@ def mic_start():
 
 @eel.expose
 def mic_audio(mic_id, b64):
-    """16 kHz mono 16-bit audio from one browser; the text goes back to that browser only."""
+    """16 kHz mono 16-bit audio from one browser. Returns level, live words and finished command."""
     rec = _vosk["recs"].get(mic_id)
     if rec is None:
         return {"ok": False}
-    speaking = time.time() < state["speaking_until"] or (_speak_proc is not None and _speak_proc.poll() is None)
-    if speaking:                                          # do not listen to our own voice
-        return {"ok": True, "text": ""}
-    text = ""
-    if rec.AcceptWaveform(base64.b64decode(b64)):
-        text = json.loads(rec.Result()).get("text", "").replace("[unk]", "").strip()
-    return {"ok": True, "text": text}
+    data = base64.b64decode(b64)
+    level = float(np.abs(np.frombuffer(data, np.int16).astype(np.int32)).max()) / 32767 if data else 0.0
+    if time.time() < state["speaking_until"]:             # [patch-voice] time limit only: a stuck espeak cannot deafen us
+        return {"ok": True, "level": level, "partial": "", "text": "", "paused": True}
+    text, partial = "", ""
+    last = _vosk.setdefault("last", {})
+    clean = lambda s: " ".join(w for w in s.split() if w != "[unk]")
+    if rec.AcceptWaveform(data):
+        text = clean(json.loads(rec.Result()).get("text", ""))
+        last.pop(mic_id, None)
+    else:
+        partial = clean(json.loads(rec.PartialResult()).get("partial", ""))
+        words, count = last.get(mic_id, ("", 0))
+        count = count + 1 if partial and partial == words else 0
+        last[mic_id] = (partial, count)
+        if count >= 5:                                    # same words for about 1.3 s: room noise hid the pause
+            text = clean(json.loads(rec.FinalResult()).get("text", ""))
+            partial = ""
+            last.pop(mic_id, None)
+    if text:
+        print("[voice] heard:", text, flush=True)
+    return {"ok": True, "level": level, "partial": partial, "text": text}
 
 
 @eel.expose

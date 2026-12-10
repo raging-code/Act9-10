@@ -669,11 +669,37 @@ function micStop() {
   mic = null;
   micLabel(false);
   if (!m) return;
+  micStatus('Microphone off.');
   m.node.disconnect();
   m.src.disconnect();
   m.stream.getTracks().forEach(t => t.stop());
   m.ctx.close();
   eel.mic_stop(m.id);
+}
+
+/* [patch-voice] mic-status: level bar + live words */
+function micStatus(text) {
+  let el = $('mic-status');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'mic-status';
+    el.className = 'hint';
+    el.setAttribute('aria-live', 'off');
+    el.style.cssText = 'margin-top:8px;min-height:34px';
+    $('mic-btn').after(el);
+  }
+  el.textContent = text;
+}
+function micShow(a) {
+  if (!mic) return;
+  const now = Date.now();
+  if (a.level > 0.03) mic.soundAt = now;
+  const bars = Math.min(10, Math.round(Math.sqrt(a.level || 0) * 10));
+  const note = a.paused ? 'paused while Mini-Bot is talking'
+    : a.partial ? 'hearing: ' + a.partial
+    : now - mic.soundAt > 5000 ? 'no sound from this microphone: check it is not muted and is the right one'
+    : 'say a command, e.g. "what do you see"';
+  micStatus('Mic [' + '|'.repeat(bars) + '·'.repeat(10 - bars) + '] ' + mic.device + ' · ' + note);
 }
 
 async function micStart() {
@@ -689,7 +715,7 @@ async function micStart() {
     const r = await eel.mic_start()();
     if (!r.ok) throw new Error(r.message);
     const src = ctx.createMediaStreamSource(stream), node = ctx.createScriptProcessor(4096, 1, 1);
-    const m = { stream, ctx, src, node, id: r.id };
+    const m = { stream, ctx, src, node, id: r.id, soundAt: Date.now(), device: stream.getAudioTracks()[0].label || 'microphone' };
     const step = ctx.sampleRate / 16000;                   // browsers record at 44.1/48 kHz, Vosk wants 16 kHz
     let out = [], pos = 0, sum = 0, n = 0;
     node.onaudioprocess = e => {
@@ -703,7 +729,7 @@ async function micStart() {
       eel.mic_audio(m.id, btoa(String.fromCharCode.apply(null, bytes)))().then(a => {
         if (mic !== m) return;
         if (!a.ok) { micStop(); botLog('bot', 'The microphone session ended. Press Start listening again.'); }
-        else if (a.text) runCommand(a.text);
+        else { micShow(a); if (a.text) runCommand(a.text); }
       });
     };
     src.connect(node);
