@@ -144,6 +144,10 @@ PALETTE = [(80, 230, 60), (230, 220, 0), (0, 210, 255),
            (0, 140, 255), (255, 90, 200), (255, 140, 60)]
 
 # ------------------------------------------------------------------ MODEL
+# [patch.mjs] model-check
+for _p in (MODEL_PATH, LABELS_PATH):
+    if not os.path.isfile(_p):
+        raise SystemExit(f"Missing model file: {_p}\nRun:  node patch.mjs   (downloads the default COCO model)")
 with open(LABELS_PATH) as f:
     LABELS = [line.strip() for line in f if line.strip()]
 if LABELS and LABELS[0] == "???":
@@ -345,15 +349,47 @@ def draw_box(frame, x1, y1, x2, y2, label, color):
 
 
 # ------------------------------------------------------------------ THREAD 1: capture
+# [patch.mjs] usb-camera-search
+_SKIP_CAM = ("pispbe", "rp1-cfe", "rpi-hevc", "hevc", "bcm2835-codec", "bcm2835-isp",
+             "codec", "unicam", "m2m")          # Pi 5/4 internal nodes - never a webcam
+
+
+def _camera_nodes():
+    """Indexes of real capture devices (first node of each camera), read from sysfs."""
+    base = "/sys/class/video4linux"
+    if not os.path.isdir(base):                 # not Linux (Windows/macOS): just try a few indexes
+        return list(range(5))
+    nodes = []
+    for d in sorted(os.listdir(base), key=lambda s: int(s[5:]) if s[5:].isdigit() else 0):
+        if not d.startswith("video") or not d[5:].isdigit():
+            continue
+        try:
+            with open(os.path.join(base, d, "name")) as f:
+                name = f.read().strip().lower()
+            with open(os.path.join(base, d, "index")) as f:
+                idx = f.read().strip()
+        except OSError:
+            continue
+        if idx != "0" or any(s in name for s in _SKIP_CAM):
+            continue
+        nodes.append(int(d[5:]))
+    return nodes
+
+
 def find_camera(prefer=0, max_index=32):
-    """Pi 5 reserves /dev/video0-7 for its CSI camera ports, so a USB webcam may be video8 or higher."""
-    order = [prefer] + [i for i in range(max_index) if i != prefer]
-    for i in order:
+    nodes = _camera_nodes()
+    if prefer in nodes:
+        nodes.remove(prefer)
+        nodes.insert(0, prefer)
+    for i in nodes:
         c = cv2.VideoCapture(i, cv2.CAP_V4L2 if os.name != "nt" else cv2.CAP_ANY)
-        ok = c.isOpened() and c.read()[0]
+        got = c.isOpened() and c.read()[0]
         c.release()
-        if ok:
+        if got:
             return i
+    if not getattr(find_camera, "warned", False):
+        find_camera.warned = True
+        print("[camera] No USB webcam found. Plug it in, then check:  ls /dev/video*   and   v4l2-ctl --list-devices")
     return None
 
 
@@ -661,7 +697,37 @@ def speak(text):
 
 # ------------------------------------------------------------------ MAIN
 def on_close(page, sockets):
-    state["running"] = False
+    # [patch.mjs] closing a browser tab must not stop the camera/detector
+    pass
+
+
+# [patch.mjs] lan-urls
+def lan_ips():
+    import socket
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))          # no packet is sent, just picks the active interface
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    try:
+        ips.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except Exception:
+        pass
+    return sorted(i for i in ips if not i.startswith("127."))
+
+
+def print_urls():
+    print("")
+    print("=" * 60)
+    print(" Web app is running. Open one of these links in a browser:")
+    print(f"   This device : http://localhost:{PORT}/index.html")
+    for ip in lan_ips():
+        print(f"   Other device: http://{ip}:{PORT}/index.html   (same network)")
+    print(" Stop with Ctrl+C.")
+    print("=" * 60, flush=True)
 
 
 if __name__ == "__main__":
@@ -670,8 +736,6 @@ if __name__ == "__main__":
     threading.Thread(target=process_loop, daemon=True).start()
     threading.Thread(target=buzzer_loop, daemon=True).start()
     threading.Thread(target=voice_loop, daemon=True).start()
-    try:
-        eel.start("index.html", size=(1280, 820), port=PORT, close_callback=on_close)
-    except EnvironmentError:
-        print(f"Open http://localhost:{PORT}/index.html in your browser")
-        eel.start("index.html", mode=None, port=PORT, close_callback=on_close)
+    print_urls()
+    # [patch.mjs] no browser auto-open, reachable from the whole network
+    eel.start("index.html", mode=None, host="0.0.0.0", port=PORT, close_callback=on_close)

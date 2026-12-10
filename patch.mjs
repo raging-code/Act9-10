@@ -1,0 +1,296 @@
+#!/usr/bin/env node
+/**
+ * patch.mjs - fixes for Act9-10 (Object_Detection + Facial_recog)
+ *
+ *   1. Missing models  -> downloads models/detect.tflite + models/labelmap.txt (Object_Detection)
+ *                         and the two .onnx files (Facial_recog) if they are not there yet.
+ *   2. No auto-open    -> the browser is never launched; the app listens on 0.0.0.0 and prints
+ *                         the http://<ip>:8000 links in the terminal (open them from any device
+ *                         on the same network).
+ *   3. Closing a tab   -> no longer stops the camera/detector (important when several devices
+ *                         connect). Stop the app with Ctrl+C.
+ *   4. Camera search   -> only probes real USB cameras (via /sys/class/video4linux) instead of
+ *                         opening /dev/video0-31, which hung ~10 s per Pi 5 codec/ISP node.
+ *   5. Friendly error  -> clear message instead of a traceback when a model file is missing.
+ *
+ * Usage (Node 18+), from the folder that contains Facial_recog/ and Object_Detection/:
+ *     node patch.mjs
+ * Safe to run more than once. Originals are saved as app.py.bak.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const MARK = "# [patch.mjs]";
+
+const COCO_ZIP =
+  "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip";
+const ONNX = [
+  "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+  "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+];
+
+// ---------------------------------------------------------------- helpers
+const log = (...a) => console.log(...a);
+const ok = (m) => log(`  [ok]   ${m}`);
+const skip = (m) => log(`  [skip] ${m}`);
+const warn = (m) => log(`  [WARN] ${m}`);
+
+function findProjectRoot() {
+  const candidates = [process.cwd(), HERE, path.join(HERE, "Act9-10-main"), path.join(process.cwd(), "Act9-10-main")];
+  for (const c of candidates) {
+    if (fs.existsSync(path.join(c, "Object_Detection", "app.py")) || fs.existsSync(path.join(c, "Facial_recog", "app.py")))
+      return c;
+  }
+  return null;
+}
+
+async function download(url, dest) {
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+  fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+}
+
+function unzip(zipFile, outDir) {
+  try {
+    execFileSync("unzip", ["-o", "-q", zipFile, "-d", outDir], { stdio: "inherit" });
+  } catch {
+    execFileSync("python3", ["-m", "zipfile", "-e", zipFile, outDir], { stdio: "inherit" });
+  }
+}
+
+function findFile(dir, name) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      const r = findFile(p, name);
+      if (r) return r;
+    } else if (e.name === name) return p;
+  }
+  return null;
+}
+
+/** Edit a file with a list of [description, fn(text) -> newText|null]. Backs up once. */
+function patchFile(file, steps) {
+  let text = fs.readFileSync(file, "utf8");
+  const original = text;
+  for (const [what, fn] of steps) {
+    const out = fn(text);
+    if (out === "already") skip(`${what} (already patched)`);
+    else if (out === null) warn(`${what}: expected code not found - not changed`);
+    else {
+      text = out;
+      ok(what);
+    }
+  }
+  if (text !== original) {
+    if (!fs.existsSync(file + ".bak")) fs.writeFileSync(file + ".bak", original);
+    fs.writeFileSync(file, text);
+  }
+}
+
+// ---------------------------------------------------------------- python snippets
+const URL_HELPERS = `${MARK} lan-urls
+def lan_ips():
+    import socket
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))          # no packet is sent, just picks the active interface
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    try:
+        ips.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except Exception:
+        pass
+    return sorted(i for i in ips if not i.startswith("127."))
+
+
+def print_urls():
+    print("")
+    print("=" * 60)
+    print(" Web app is running. Open one of these links in a browser:")
+    print(f"   This device : http://localhost:{PORT}/index.html")
+    for ip in lan_ips():
+        print(f"   Other device: http://{ip}:{PORT}/index.html   (same network)")
+    print(" Stop with Ctrl+C.")
+    print("=" * 60, flush=True)
+
+
+`;
+
+const NEW_ON_CLOSE = `def on_close(page, sockets):
+    ${MARK} closing a browser tab must not stop the camera/detector
+    pass`;
+
+const NEW_START = `    print_urls()
+    ${MARK} no browser auto-open, reachable from the whole network
+    eel.start("index.html", mode=None, host="0.0.0.0", port=PORT, close_callback=on_close)`;
+
+const NEW_FIND_CAMERA = `${MARK} usb-camera-search
+_SKIP_CAM = ("pispbe", "rp1-cfe", "rpi-hevc", "hevc", "bcm2835-codec", "bcm2835-isp",
+             "codec", "unicam", "m2m")          # Pi 5/4 internal nodes - never a webcam
+
+
+def _camera_nodes():
+    """Indexes of real capture devices (first node of each camera), read from sysfs."""
+    base = "/sys/class/video4linux"
+    if not os.path.isdir(base):                 # not Linux (Windows/macOS): just try a few indexes
+        return list(range(5))
+    nodes = []
+    for d in sorted(os.listdir(base), key=lambda s: int(s[5:]) if s[5:].isdigit() else 0):
+        if not d.startswith("video") or not d[5:].isdigit():
+            continue
+        try:
+            with open(os.path.join(base, d, "name")) as f:
+                name = f.read().strip().lower()
+            with open(os.path.join(base, d, "index")) as f:
+                idx = f.read().strip()
+        except OSError:
+            continue
+        if idx != "0" or any(s in name for s in _SKIP_CAM):
+            continue
+        nodes.append(int(d[5:]))
+    return nodes
+
+
+def find_camera(prefer=0, max_index=32):
+    nodes = _camera_nodes()
+    if prefer in nodes:
+        nodes.remove(prefer)
+        nodes.insert(0, prefer)
+    for i in nodes:
+        c = cv2.VideoCapture(i, cv2.CAP_V4L2 if os.name != "nt" else cv2.CAP_ANY)
+        got = c.isOpened() and c.read()[0]
+        c.release()
+        if got:
+            return i
+    if not getattr(find_camera, "warned", False):
+        find_camera.warned = True
+        print("[camera] No USB webcam found. Plug it in, then check:  ls /dev/video*   and   v4l2-ctl --list-devices")
+    return None
+
+
+`;
+
+// ---------------------------------------------------------------- shared patch steps (both apps)
+function commonSteps() {
+  return [
+    [
+      "print LAN links + no browser auto-open (host 0.0.0.0)",
+      (t) => {
+        if (t.includes(`${MARK} lan-urls`)) return "already";
+        const re =
+          /    try:\n        eel\.start\("index\.html", size=\(1280, 820\), port=PORT, close_callback=on_close\)\n    except EnvironmentError:\n        print\(f"Open http:\/\/localhost:\{PORT\}\/index\.html in your browser"\)\n        eel\.start\("index\.html", mode=None, port=PORT, close_callback=on_close\)/;
+        if (!re.test(t)) return null;
+        t = t.replace(re, () => NEW_START);
+        // helpers go right above `if __name__ == "__main__":`
+        return t.replace(/\nif __name__ == "__main__":/, () => `\n${URL_HELPERS}if __name__ == "__main__":`);
+      },
+    ],
+    [
+      "closing a browser tab no longer stops the app",
+      (t) => {
+        if (t.includes(`${MARK} closing a browser tab`)) return "already";
+        const re = /def on_close\(page, sockets\):\n    state\["running"\] = False/;
+        return re.test(t) ? t.replace(re, () => NEW_ON_CLOSE) : null;
+      },
+    ],
+    [
+      "camera search only probes real USB cameras",
+      (t) => {
+        if (t.includes(`${MARK} usb-camera-search`)) return "already";
+        const re = /def find_camera\(prefer=0, max_index=32\):[\s\S]*?\n\n\n(?=def capture_loop)/;
+        return re.test(t) ? t.replace(re, () => NEW_FIND_CAMERA) : null;
+      },
+    ],
+  ];
+}
+
+// ---------------------------------------------------------------- main
+const root = findProjectRoot();
+if (!root) {
+  console.error("Could not find Object_Detection/ or Facial_recog/. Run this from the folder that contains them:\n  node patch.mjs");
+  process.exit(1);
+}
+log(`Project folder: ${root}\n`);
+
+// ---- Object_Detection
+const od = path.join(root, "Object_Detection");
+if (fs.existsSync(path.join(od, "app.py"))) {
+  log("Object_Detection");
+  fs.mkdirSync(path.join(od, "models"), { recursive: true });
+  const det = path.join(od, "models", "detect.tflite");
+  const lab = path.join(od, "models", "labelmap.txt");
+  if (fs.existsSync(det) && fs.existsSync(lab)) {
+    skip("models/detect.tflite + labelmap.txt already present");
+  } else {
+    try {
+      log("  downloading COCO SSD MobileNet model (~4 MB)...");
+      const tmp = fs.mkdtempSync(path.join(od, ".dl-"));
+      const zip = path.join(tmp, "model.zip");
+      await download(COCO_ZIP, zip);
+      unzip(zip, tmp);
+      const d = findFile(tmp, "detect.tflite");
+      const l = findFile(tmp, "labelmap.txt");
+      if (!d || !l) throw new Error("detect.tflite / labelmap.txt not found inside the zip");
+      fs.copyFileSync(d, det);
+      fs.copyFileSync(l, lab);
+      fs.rmSync(tmp, { recursive: true, force: true });
+      ok("models/detect.tflite + models/labelmap.txt installed");
+    } catch (e) {
+      warn(`model download failed: ${e.message}`);
+      warn(`download it manually:  ${COCO_ZIP}`);
+      warn("then put detect.tflite and labelmap.txt in Object_Detection/models/");
+    }
+  }
+  patchFile(path.join(od, "app.py"), [
+    ...commonSteps(),
+    [
+      "friendly error when a model file is missing",
+      (t) => {
+        if (t.includes(`${MARK} model-check`)) return "already";
+        const needle = "with open(LABELS_PATH) as f:";
+        if (!t.includes(needle)) return null;
+        return t.replace(
+          needle,
+          () =>
+            `${MARK} model-check\nfor _p in (MODEL_PATH, LABELS_PATH):\n    if not os.path.isfile(_p):\n        raise SystemExit(f"Missing model file: {_p}\\nRun:  node patch.mjs   (downloads the default COCO model)")\n${needle}`
+        );
+      },
+    ],
+  ]);
+  log("");
+}
+
+// ---- Facial_recog
+const fr = path.join(root, "Facial_recog");
+if (fs.existsSync(path.join(fr, "app.py"))) {
+  log("Facial_recog");
+  fs.mkdirSync(path.join(fr, "models"), { recursive: true });
+  for (const url of ONNX) {
+    const dest = path.join(fr, "models", path.basename(url));
+    if (fs.existsSync(dest) && fs.statSync(dest).size > 100000) {
+      skip(`${path.basename(url)} already present`);
+      continue;
+    }
+    try {
+      log(`  downloading ${path.basename(url)}...`);
+      await download(url, dest);
+      ok(`${path.basename(url)} installed`);
+    } catch (e) {
+      warn(`download failed: ${e.message}`);
+    }
+  }
+  patchFile(path.join(fr, "app.py"), commonSteps());
+  log("");
+}
+
+log("Done. Now run one app at a time:");
+log("  cd Object_Detection   (or Facial_recog)");
+log("  python app.py");
+log("Then open the printed http://<ip>:8000/index.html link on any device on your network.");
