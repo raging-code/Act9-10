@@ -714,6 +714,117 @@ def speak(text):
         return False
 
 
+# [patch-mic] browser-mic: the audio comes from the browser, speech is recognised here (offline)
+VOSK_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+_vosk = {"model": None, "status": "", "recs": {}, "next": 0}
+
+
+def _model_dir():
+    for p in (VOSK_MODEL_PATH, os.path.join("..", VOSK_MODEL_PATH)):     # app folder or project folder
+        if os.path.isfile(os.path.join(p, "am", "final.mdl")):
+            return p
+    return None
+
+
+def _download_model():
+    import shutil
+    import urllib.request
+    import zipfile
+    tmp = "models/.vosk-download"
+    try:
+        _vosk["status"] = "downloading"
+        print("[voice] downloading the speech model (about 40 MB, first time only)...", flush=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        zpath = os.path.join(tmp, "model.zip")
+        with urllib.request.urlopen(VOSK_URL, timeout=60) as r, open(zpath, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(tmp)
+        shutil.rmtree(VOSK_MODEL_PATH, ignore_errors=True)               # leftover of a broken copy
+        os.replace(os.path.join(tmp, os.path.basename(VOSK_MODEL_PATH)), VOSK_MODEL_PATH)
+        _vosk["status"] = ""
+        print("[voice] speech model ready")
+    except Exception as e:
+        _vosk["status"] = "download failed: %s" % e
+        print("[voice]", _vosk["status"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def fetch_model_if_missing():
+    if VoskModel is not None and not _model_dir() and _vosk["status"] != "downloading":
+        _vosk["status"] = "downloading"
+        threading.Thread(target=_download_model, daemon=True).start()
+
+
+@eel.expose
+def mic_start():
+    if VoskModel is None:
+        return {"ok": False, "message": "vosk is not installed. Delete .venv/optional_failed.txt and restart, or: .venv/bin/pip install vosk"}
+    if _vosk["model"] is None:
+        d = _model_dir()
+        if not d:
+            failed = _vosk["status"].startswith("download failed")
+            msg = _vosk["status"] if failed else "The speech model is still downloading. Try again in a minute."
+            fetch_model_if_missing()
+            return {"ok": False, "message": msg}
+        _vosk["model"] = VoskModel(d)
+    _vosk["next"] += 1
+    recs = _vosk["recs"]
+    recs[_vosk["next"]] = KaldiRecognizer(_vosk["model"], 16000, GRAMMAR)
+    while len(recs) > 8:                                  # tabs closed without pressing Stop
+        recs.pop(next(iter(recs)))
+    return {"ok": True, "id": _vosk["next"]}
+
+
+@eel.expose
+def mic_audio(mic_id, b64):
+    """16 kHz mono 16-bit audio from one browser; the text goes back to that browser only."""
+    rec = _vosk["recs"].get(mic_id)
+    if rec is None:
+        return {"ok": False}
+    speaking = time.time() < state["speaking_until"] or (_speak_proc is not None and _speak_proc.poll() is None)
+    if speaking:                                          # do not listen to our own voice
+        return {"ok": True, "text": ""}
+    text = ""
+    if rec.AcceptWaveform(base64.b64decode(b64)):
+        text = json.loads(rec.Result()).get("text", "").replace("[unk]", "").strip()
+    return {"ok": True, "text": text}
+
+
+@eel.expose
+def mic_stop(mic_id):
+    _vosk["recs"].pop(mic_id, None)
+
+
+# [patch-mic] https: browsers only allow the microphone on https:// (or localhost)
+def enable_https():
+    """Serve over HTTPS with a self-signed certificate. Set HTTP=1 to keep plain http."""
+    if os.environ.get("HTTP") == "1":
+        return "http"
+    cert, key = "certs/cert.pem", "certs/key.pem"
+    try:
+        if not (os.path.isfile(cert) and os.path.isfile(key)):
+            os.makedirs("certs", exist_ok=True)
+            with open("certs/.gitignore", "w") as f:
+                f.write("*\n")                            # never commit the private key
+            names = ",".join(["DNS:localhost", "IP:127.0.0.1"] + ["IP:" + i for i in lan_ips()])
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825",
+                            "-subj", "/CN=pi-vision", "-addext", "subjectAltName=" + names,
+                            "-keyout", key, "-out", cert], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import functools
+        import ssl
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)   # fail here, not later
+        from gevent import pywsgi
+        pywsgi.WSGIServer = functools.partial(pywsgi.WSGIServer, certfile=cert, keyfile=key)
+        return "https"
+    except Exception as e:
+        print("[https] not available (%r). Microphone will only work on http://localhost" % e)
+        return "http"
+
+
 # ------------------------------------------------------------------ MAIN
 def on_close(page, sockets):
     # [patch.mjs] closing a browser tab must not stop the camera/detector
@@ -738,13 +849,13 @@ def lan_ips():
     return sorted(i for i in ips if not i.startswith("127."))
 
 
-def print_urls():
+def print_urls(scheme="http"):
     print("")
     print("=" * 60)
     print(" Web app is running. Open one of these links in a browser:")
-    print(f"   This device : http://localhost:{PORT}/index.html")
+    print(f"   This device : {scheme}://localhost:{PORT}/index.html")
     for ip in lan_ips():
-        print(f"   Other device: http://{ip}:{PORT}/index.html   (same network)")
+        print(f"   Other device: {scheme}://{ip}:{PORT}/index.html   (same network)")
     print(" Stop with Ctrl+C.")
     print("=" * 60, flush=True)
 
@@ -754,6 +865,8 @@ if __name__ == "__main__":
     eel.init("web")
     for fn in (capture_loop, process_loop, buzzer_loop, voice_loop):
         threading.Thread(target=fn, daemon=True).start()
-    print_urls()
+    SCHEME = enable_https()   # [patch-mic] start
+    fetch_model_if_missing()
+    print_urls(SCHEME)
     # [patch.mjs] no browser auto-open, reachable from the whole network
     eel.start("index.html", mode=None, host="0.0.0.0", port=PORT, close_callback=on_close)

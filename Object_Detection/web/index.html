@@ -658,6 +658,79 @@ $('bg-hud').style.cursor = 'pointer';
 $('bg-hud').title = 'Click to learn the empty scene';
 $('bg-hud').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint-top').innerText = m; }));
 
+/* [patch-mic] browser-mic-script: use the mic of the device showing this page */
+let mic = null, micBusy = false;
+handleVoice = function () {};                              // the Pi's own microphone is no longer used
+
+function micLabel(on) { listening = on; setMic(); }
+
+function micStop() {
+  const m = mic;
+  mic = null;
+  micLabel(false);
+  if (!m) return;
+  m.node.disconnect();
+  m.src.disconnect();
+  m.stream.getTracks().forEach(t => t.stop());
+  m.ctx.close();
+  eel.mic_stop(m.id);
+}
+
+async function micStart() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    botLog('bot', 'The browser blocks the microphone on this address. Open the https:// link printed by python app.py.');
+    return;
+  }
+  let stream, ctx;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    const r = await eel.mic_start()();
+    if (!r.ok) throw new Error(r.message);
+    const src = ctx.createMediaStreamSource(stream), node = ctx.createScriptProcessor(4096, 1, 1);
+    const m = { stream, ctx, src, node, id: r.id };
+    const step = ctx.sampleRate / 16000;                   // browsers record at 44.1/48 kHz, Vosk wants 16 kHz
+    let out = [], pos = 0, sum = 0, n = 0;
+    node.onaudioprocess = e => {
+      for (const v of e.inputBuffer.getChannelData(0)) {
+        sum += v; n++; pos++;
+        if (pos >= step) { pos -= step; out.push(Math.max(-1, Math.min(1, sum / n)) * 32767); sum = 0; n = 0; }
+      }
+      if (out.length < 4000 || mic !== m) return;          // send about 4 times a second
+      const bytes = new Uint8Array(new Int16Array(out).buffer);
+      out = [];
+      eel.mic_audio(m.id, btoa(String.fromCharCode.apply(null, bytes)))().then(a => {
+        if (mic !== m) return;
+        if (!a.ok) { micStop(); botLog('bot', 'The microphone session ended. Press Start listening again.'); }
+        else if (a.text) runCommand(a.text);
+      });
+    };
+    src.connect(node);
+    node.connect(ctx.destination);                         // required for onaudioprocess to run
+    mic = m;
+    micLabel(true);
+    botLog('bot', 'Listening with this device’s microphone…');
+  } catch (e) {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    if (ctx) ctx.close();
+    botLog('bot', e.name === 'NotAllowedError' ? 'Microphone permission was denied. Allow it in the address bar, then try again.'
+      : e.name === 'NotFoundError' ? 'No microphone found on this device.' : e.message);
+  }
+}
+
+{
+  const old = $('mic-btn'), btn = old.cloneNode(true);     // drops the old "Pi microphone" click handler
+  old.replaceWith(btn);
+  btn.addEventListener('click', async () => {
+    if (micBusy) return;
+    micBusy = true;
+    voiceEnabled = true;
+    if (mic) micStop(); else await micStart();
+    micBusy = false;
+  });
+}
+
 loadCameras();
 loop();
 </script>
