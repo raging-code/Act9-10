@@ -401,7 +401,7 @@ def capture_loop():
         if state["reopen"]:
             if cap is not None:
                 cap.release()
-            cap = cv2.VideoCapture(state["cam_index"])
+            cap = cv2.VideoCapture(state["cam_index"], cv2.CAP_V4L2 if os.name != "nt" else cv2.CAP_ANY)  # [patch.mjs] v4l2-open
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAM_W)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAM_H)
@@ -542,14 +542,10 @@ def set_camera(index):
 
 @eel.expose
 def list_cameras(max_test=32):
+    # [patch.mjs] list-cameras
     found = [state["cam_index"]]            # the capture thread already holds this one
-    for i in range(max_test):
-        if i in found:
-            continue
-        c = cv2.VideoCapture(i, cv2.CAP_V4L2 if os.name != "nt" else cv2.CAP_ANY)
-        ok = c.isOpened() and c.read()[0]   # skips metadata / CSI nodes that give no frames
-        c.release()
-        if ok:
+    for i in _camera_nodes():               # real capture devices only (read from sysfs, no probing)
+        if i not in found:
             found.append(i)
     return sorted(found)
 

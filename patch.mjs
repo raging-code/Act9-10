@@ -11,7 +11,11 @@
  *                         connect). Stop the app with Ctrl+C.
  *   4. Camera search   -> only probes real USB cameras (via /sys/class/video4linux) instead of
  *                         opening /dev/video0-31, which hung ~10 s per Pi 5 codec/ISP node.
- *   5. Friendly error  -> clear message instead of a traceback when a model file is missing.
+ *   5. Camera dropdown -> the page's "list cameras" call no longer brute-force opens /dev/video0-31
+ *                         (that froze the whole web server for minutes on a Pi 5).
+ *   6. V4L2 backend    -> the webcam is opened with V4L2 instead of GStreamer (no GStreamer warnings,
+ *                         MJPG / resolution settings are honoured).
+ *   7. Friendly error  -> clear message instead of a traceback when a model file is missing.
  *
  * Usage (Node 18+), from the folder that contains Facial_recog/ and Object_Detection/:
  *     node patch.mjs
@@ -177,6 +181,14 @@ def find_camera(prefer=0, max_index=32):
 
 `;
 
+const NEW_LIST_CAMERAS = `def list_cameras(max_test=32):
+    ${MARK} list-cameras
+    found = [state["cam_index"]]            # the capture thread already holds this one
+    for i in _camera_nodes():               # real capture devices only (read from sysfs, no probing)
+        if i not in found:
+            found.append(i)
+    return sorted(found)`;
+
 // ---------------------------------------------------------------- shared patch steps (both apps)
 function commonSteps() {
   return [
@@ -206,6 +218,26 @@ function commonSteps() {
         if (t.includes(`${MARK} usb-camera-search`)) return "already";
         const re = /def find_camera\(prefer=0, max_index=32\):[\s\S]*?\n\n\n(?=def capture_loop)/;
         return re.test(t) ? t.replace(re, () => NEW_FIND_CAMERA) : null;
+      },
+    ],
+    [
+      "camera dropdown no longer probes /dev/video0-31 (was freezing the server)",
+      (t) => {
+        if (t.includes(`${MARK} list-cameras`)) return "already";
+        const re = /def list_cameras\(max_test=32\):[\s\S]*?    return sorted\(found\)/;
+        return re.test(t) ? t.replace(re, () => NEW_LIST_CAMERAS) : null;
+      },
+    ],
+    [
+      "open the webcam with the V4L2 backend (not GStreamer)",
+      (t) => {
+        if (t.includes(`${MARK} v4l2-open`)) return "already";
+        const old = 'cap = cv2.VideoCapture(state["cam_index"])';
+        if (!t.includes(old)) return null;
+        return t.replace(
+          old,
+          () => `cap = cv2.VideoCapture(state["cam_index"], cv2.CAP_V4L2 if os.name != "nt" else cv2.CAP_ANY)  ${MARK} v4l2-open`
+        );
       },
     ],
   ];
