@@ -125,7 +125,9 @@ PORT         = 8000
 BUZZER_PIN       = 18          # passive buzzer on GPIO18 (BCM numbering)
 BUZZER_FREQ      = 880         # Hz (gpiozero TonalBuzzer default range is 220-880)
 ALLOWED_DEFAULT  = ["person"]  # expected objects, everything else is "foreign"
-FOREIGN_FRAMES   = 5           # consecutive frames before the alarm starts
+FOREIGN_FRAMES   = 10          # consecutive frames before the alarm starts  [patch-buzzer]
+ALARM_MIN_CONF   = float(os.environ.get("ALARM_MIN_CONF", "0.55"))   # weaker foreign detections get a box but no buzzer  [patch-buzzer]
+ALARM_UNKNOWN    = os.environ.get("ALARM_UNKNOWN", "on").lower() != "off"  # off = "unknown object" blobs never sound the buzzer  [patch-buzzer]
 
 # --- raw EfficientDet decoding (only used when the model has 2 outputs) ---
 RAW_BOX_ORDER  = "yxhw"        # model box order [ty,tx,th,tw]. If boxes look wrong try "xywh"
@@ -923,7 +925,7 @@ def process_loop():
             cached = []
 
         # alarm logic: foreign object must stay in view for a few frames
-        has_foreign = any(d["foreign"] for d in cached)
+        has_foreign = any(d["foreign"] and (d["conf"] >= ALARM_MIN_CONF if d["cls"] != -1 else ALARM_UNKNOWN) for d in cached)  # [patch-buzzer]
         state["foreign_streak"] = state["foreign_streak"] + 1 if has_foreign else 0
         state["alarm"] = state["foreign_streak"] >= FOREIGN_FRAMES
 
