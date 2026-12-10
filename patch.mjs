@@ -18,6 +18,9 @@
  *   7. Friendly error  -> clear message instead of a traceback when a model file is missing.
  *   8. Fewer false hits-> (Object_Detection) tiny boxes are ignored and a detection is only shown /
  *                         counted / alarmed when it appears in 3 of the last 5 frames.
+ *  10. Better model   -> (Object_Detection) installs EfficientDet-Lite (more accurate than the old
+ *                         2018 SSD MobileNet). Choose with:  node patch.mjs --model=lite0|lite1|lite2|ssd
+ *                         (default lite1; lite0 = fastest, lite2 = most accurate, ssd = the old model).
  *   9. Matching colours-> (Object_Detection page) foreign objects are red in the side panel too,
  *                         like their box on the video (they were purple/green before).
  *
@@ -39,6 +42,19 @@ const ONNX = [
   "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
   "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
 ];
+
+const CORAL = "https://raw.githubusercontent.com/google-coral/test_data/master";
+const EFFDET = {
+  lite0: "efficientdet_lite0_320_ptq.tflite", // fastest
+  lite1: "efficientdet_lite1_384_ptq.tflite", // default: better accuracy, still real-time class
+  lite2: "efficientdet_lite2_448_ptq.tflite", // most accurate, slowest
+};
+const argModel = (process.argv.find((a) => a.startsWith("--model=")) || "").split("=")[1];
+const MODEL = argModel || "lite1";
+if (MODEL !== "ssd" && !EFFDET[MODEL]) {
+  console.error(`Unknown --model=${MODEL}. Use one of: lite0, lite1, lite2, ssd`);
+  process.exit(1);
+}
 
 // ---------------------------------------------------------------- helpers
 const log = (...a) => console.log(...a);
@@ -290,26 +306,57 @@ if (fs.existsSync(path.join(od, "app.py"))) {
   fs.mkdirSync(path.join(od, "models"), { recursive: true });
   const det = path.join(od, "models", "detect.tflite");
   const lab = path.join(od, "models", "labelmap.txt");
-  if (fs.existsSync(det) && fs.existsSync(lab)) {
-    skip("models/detect.tflite + labelmap.txt already present");
+  const marker = path.join(od, "models", ".installed-model");
+  const wanted = MODEL;
+  const installed = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim() : fs.existsSync(det) ? "ssd" : null;
+
+  if (installed === wanted && fs.existsSync(det) && fs.existsSync(lab)) {
+    skip(`model "${wanted}" already installed`);
   } else {
     try {
-      log("  downloading COCO SSD MobileNet model (~4 MB)...");
-      const tmp = fs.mkdtempSync(path.join(od, ".dl-"));
-      const zip = path.join(tmp, "model.zip");
-      await download(COCO_ZIP, zip);
-      unzip(zip, tmp);
-      const d = findFile(tmp, "detect.tflite");
-      const l = findFile(tmp, "labelmap.txt");
-      if (!d || !l) throw new Error("detect.tflite / labelmap.txt not found inside the zip");
-      fs.copyFileSync(d, det);
-      fs.copyFileSync(l, lab);
-      fs.rmSync(tmp, { recursive: true, force: true });
-      ok("models/detect.tflite + models/labelmap.txt installed");
+      // keep the old SSD model so `--model=ssd` can switch back without downloading
+      const bakDet = path.join(od, "models", "detect_ssd.tflite");
+      const bakLab = path.join(od, "models", "labelmap_ssd.txt");
+      if (installed === "ssd" && fs.existsSync(det) && fs.existsSync(lab) && !fs.existsSync(bakDet)) {
+        fs.copyFileSync(det, bakDet);
+        fs.copyFileSync(lab, bakLab);
+      }
+      if (wanted === "ssd") {
+        if (fs.existsSync(bakDet) && fs.existsSync(bakLab)) {
+          fs.copyFileSync(bakDet, det);
+          fs.copyFileSync(bakLab, lab);
+        } else {
+          log("  downloading COCO SSD MobileNet model (~4 MB)...");
+          const tmp = fs.mkdtempSync(path.join(od, ".dl-"));
+          const zip = path.join(tmp, "model.zip");
+          await download(COCO_ZIP, zip);
+          unzip(zip, tmp);
+          const d = findFile(tmp, "detect.tflite");
+          const l = findFile(tmp, "labelmap.txt");
+          if (!d || !l) throw new Error("detect.tflite / labelmap.txt not found inside the zip");
+          fs.copyFileSync(d, det);
+          fs.copyFileSync(l, lab);
+          fs.rmSync(tmp, { recursive: true, force: true });
+        }
+      } else {
+        const file = EFFDET[wanted];
+        log(`  downloading EfficientDet-${wanted} (${file})...`);
+        const tmpModel = det + ".part";
+        await download(`${CORAL}/${file}`, tmpModel);
+        const resLabels = await fetch(`${CORAL}/coco_labels.txt`);
+        if (!resLabels.ok) throw new Error(`HTTP ${resLabels.status} for coco_labels.txt`);
+        // this label file marks unused COCO slots as "n/a"; the app skips "???" so use that
+        const labels = (await resLabels.text())
+          .split("\n").map((x) => x.trim()).filter(Boolean)
+          .map((x) => (x === "n/a" ? "???" : x));
+        fs.renameSync(tmpModel, det);
+        fs.writeFileSync(lab, labels.join("\n") + "\n");
+      }
+      fs.writeFileSync(marker, wanted + "\n");
+      ok(`model "${wanted}" installed (models/detect.tflite + models/labelmap.txt)`);
     } catch (e) {
-      warn(`model download failed: ${e.message}`);
-      warn(`download it manually:  ${COCO_ZIP}`);
-      warn("then put detect.tflite and labelmap.txt in Object_Detection/models/");
+      warn(`model install failed: ${e.message}`);
+      warn("the previous model files were left in place");
     }
   }
   patchFile(path.join(od, "app.py"), [
