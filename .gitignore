@@ -1,0 +1,13 @@
+# Python environments (app.py recreates them)
+.venv/
+__pycache__/
+*.pyc
+# patch backups
+*.bak
+# downloaded speech model
+vosk-model-*/
+.vosk-download/
+# created while the apps run (stays on that machine)
+certs/
+registered_items.json
+Facial_recog/faces/

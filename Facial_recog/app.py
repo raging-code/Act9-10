@@ -798,6 +798,43 @@ def mic_stop(mic_id):
     _vosk["recs"].pop(mic_id, None)
 
 
+# [patch-fix] http-redirect: one port serves https, and plain http:// links are sent there
+def _install_https_server(cert, key):
+    import re
+    import socket
+    import ssl
+    from gevent import pywsgi
+
+    class Server(pywsgi.WSGIServer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, certfile=cert, keyfile=key, **kwargs)
+
+        def wrap_socket_and_handle(self, sock, address):
+            try:
+                sock.settimeout(30)
+                first = sock.recv(1, socket.MSG_PEEK)                # TLS always starts with byte 0x16
+                if first != b"\x16":
+                    if first:
+                        _to_https(sock)
+                    sock.close()
+                    return None
+                sock.settimeout(None)
+                return super().wrap_socket_and_handle(sock, address)
+            except (ssl.SSLError, OSError):                          # browser has not accepted the certificate yet
+                sock.close()
+                return None
+
+    def _to_https(sock):
+        text = sock.recv(4096).decode("latin-1")
+        line = re.match(r"[A-Z]+ (/[^\s]*) HTTP/", text)
+        host = re.search(r"(?im)^Host:[ \t]*([\w.\-\[\]:]+)[ \t]*\r?$", text)
+        if line and host:
+            sock.sendall(("HTTP/1.1 302 Found\r\nLocation: https://%s%s\r\n"
+                          "Content-Length: 0\r\nConnection: close\r\n\r\n" % (host.group(1), line.group(1))).encode("latin-1"))
+
+    pywsgi.WSGIServer = Server
+
+
 # [patch-mic] https: browsers only allow the microphone on https:// (or localhost)
 def enable_https():
     """Serve over HTTPS with a self-signed certificate. Set HTTP=1 to keep plain http."""
@@ -814,11 +851,9 @@ def enable_https():
                             "-subj", "/CN=pi-vision", "-addext", "subjectAltName=" + names,
                             "-keyout", key, "-out", cert], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        import functools
         import ssl
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)   # fail here, not later
-        from gevent import pywsgi
-        pywsgi.WSGIServer = functools.partial(pywsgi.WSGIServer, certfile=cert, keyfile=key)
+        _install_https_server(cert, key)
         return "https"
     except Exception as e:
         print("[https] not available (%r). Microphone will only work on http://localhost" % e)
