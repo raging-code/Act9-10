@@ -400,6 +400,7 @@ async function loop() {
   try {
     const d = await eel.get_frame(lastId)();
     lastId = d.id;
+    if (d.model) { const mb = document.querySelector('.hud.model'); if (mb && mb.innerText !== d.model) mb.innerText = d.model; }  // [patch-yolo]
     if (!online) setConnection(true);
     render(d);
   } catch (e) {

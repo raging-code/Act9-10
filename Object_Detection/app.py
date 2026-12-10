@@ -500,7 +500,126 @@ def _detect_new(frame, conf_thr):
     return results
 
 
+# [patch-yolo] begin
+# YOLO backend (OpenCV DNN, ONNX). Used when models/yolo.onnx exists. Env: DETECT_BACKEND=tflite forces the old model.
+YOLO_ONNX = os.path.join("models", "yolo.onnx")
+YOLO_NMS_IOU = 0.6
+_yolo = {"net": None, "size": 640, "names": [], "name": "YOLO", "failed": False}
+
+
+def _load_yolo():
+    if os.environ.get("DETECT_BACKEND", "").lower() == "tflite" or not os.path.isfile(YOLO_ONNX):
+        return
+    try:
+        cfg = {}
+        cfg_path = os.path.join("models", "yolo.json")
+        if os.path.isfile(cfg_path):
+            with open(cfg_path) as fh:
+                cfg = json.load(fh)
+        names_path = os.path.join("models", "yolo_labels.txt")
+        if os.path.isfile(names_path):
+            with open(names_path) as fh:
+                names = [line.strip() for line in fh if line.strip()]
+        else:
+            names = [n for n in LABELS if n != "???"]
+            if len(names) != 80:
+                raise ValueError("models/yolo_labels.txt is missing")
+        net = cv2.dnn.readNetFromONNX(YOLO_ONNX)
+        net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        try:
+            cv2.setNumThreads(NUM_THREADS)
+        except Exception:
+            pass
+        size = int(cfg.get("imgsz", 640))
+        net.setInput(cv2.dnn.blobFromImage(np.zeros((size, size, 3), np.uint8), 1 / 255.0, (size, size),
+                                           swapRB=True, crop=False))
+        net.forward()                                            # warm-up, and fails early if the file is not usable
+        _yolo.update(net=net, size=size, names=names, name=str(cfg.get("name", "YOLO")), failed=False)
+        for n in names:                                          # so the voice grammar knows the new names
+            if n not in LABELS:
+                LABELS.append(n)
+        print(f"[model] YOLO via OpenCV DNN: {_yolo['name']}, input {size}x{size}, {len(names)} classes", flush=True)
+    except Exception as e:
+        _yolo["net"] = None
+        print("[model] YOLO model could not be loaded, using the TFLite model:", repr(e), flush=True)
+
+
+_load_yolo()
+
+
+def model_name():
+    if _yolo["net"] is not None and not _yolo["failed"]:
+        return _yolo["name"]
+    try:
+        with open(os.path.join("models", ".installed-model")) as fh:
+            tag = fh.read().strip()
+    except OSError:
+        tag = ""
+    if tag.startswith("lite"):
+        return "EfficientDet-Lite" + tag[4:]
+    return "SSD-MobileNet" if tag == "ssd" else "EfficientDet"
+
+
+def _detect_yolo(frame, conf_thr):
+    net, size, names = _yolo["net"], _yolo["size"], _yolo["names"]
+    h, w = frame.shape[:2]
+    s = min(size / w, size / h)
+    nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+    ox, oy = (size - nw) // 2, (size - nh) // 2
+    canvas = np.full((size, size, 3), 114, np.uint8)             # letterbox: keep the aspect ratio, gray bars
+    canvas[oy:oy + nh, ox:ox + nw] = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    net.setInput(cv2.dnn.blobFromImage(canvas, 1 / 255.0, (size, size), swapRB=True, crop=False))
+    out = np.asarray(net.forward())
+    if out.ndim == 3:
+        out = out[0]
+    if out.ndim != 2:
+        return []
+    if out.shape[1] == 6 and out.shape[0] != 6 and out.shape[0] <= 1000:    # end-to-end export: x1 y1 x2 y2 score class
+        keep = out[:, 4] >= conf_thr
+        b, sc, cl = out[keep, :4], out[keep, 4], out[keep, 5].astype(int)
+    else:                                                        # YOLOv8 / YOLO11: (4 + classes, anchors)
+        if out.shape[0] < out.shape[1]:
+            out = out.T
+        probs = out[:, 4:]
+        sc, cl = probs.max(1), probs.argmax(1)
+        keep = sc >= conf_thr
+        sc, cl, c4 = sc[keep], cl[keep], out[keep, :4]
+        b = np.stack([c4[:, 0] - c4[:, 2] / 2, c4[:, 1] - c4[:, 3] / 2,
+                      c4[:, 0] + c4[:, 2] / 2, c4[:, 1] + c4[:, 3] / 2], 1)
+    if len(sc) == 0:
+        return []
+    b = b.astype(np.float32).copy()
+    b[:, [0, 2]] = ((b[:, [0, 2]] - ox) / (nw / w)).clip(0, w)   # undo letterbox, clamp to the frame
+    b[:, [1, 3]] = ((b[:, [1, 3]] - oy) / (nh / h)).clip(0, h)
+    ok = ((b[:, 2] - b[:, 0]) >= 2) & ((b[:, 3] - b[:, 1]) >= 2)
+    b, sc, cl = b[ok], sc[ok], cl[ok]
+    results = []
+    for c in np.unique(cl):
+        if not 0 <= int(c) < len(names):
+            continue
+        m = np.where(cl == c)[0]
+        for k in nms_np(b[m], sc[m], YOLO_NMS_IOU):
+            x1, y1, x2, y2 = b[m][k].astype(int)
+            name = names[int(c)]
+            results.append({"label": name, "conf": round(float(sc[m][k]), 2), "cls": int(c),
+                            "foreign": name.lower() not in state["allowed"],
+                            "box": (int(x1), int(y1), int(x2), int(y2))})
+    return results
+
+
 def detect(frame, conf_thr):
+    if _yolo["net"] is not None and not _yolo["failed"]:
+        try:
+            return _detect_yolo(frame, conf_thr)
+        except Exception as e:
+            _yolo["failed"] = True                               # print once, then use the TFLite model
+            print("[detect] YOLO failed, using the TFLite model:", repr(e), flush=True)
+    return _detect_tflite(frame, conf_thr)
+# [patch-yolo] end
+
+
+def _detect_tflite(frame, conf_thr):
     if not DETECT_LEGACY and not _new_failed[0]:
         try:
             return _detect_new(frame, conf_thr)
@@ -863,6 +982,7 @@ def get_frame(last_id=-1):
             "registered_ver": _reg_ver[0],   # [patch-register] register-items-version
             "voice": state["voice_status"],
             "heard": _drain_heard(),
+            "model": model_name(),   # [patch-yolo]
         }
 
 
