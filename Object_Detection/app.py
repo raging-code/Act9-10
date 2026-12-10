@@ -24,6 +24,7 @@ PACKAGES = [   # (import name(s), pip spec, required, optional check code)
     ("numpy", "numpy", True, None),
     ("gpiozero", "gpiozero", False, None),          # buzzer (optional)
     ("vosk", "vosk", False, None),                  # offline voice (optional)
+    ("piper", "piper-tts", False, None),            # natural voice (Piper)
     ("torch", "torch", False, None),                # Activity 8 voice (MMS-TTS)
     ("transformers", "transformers", False, None),
 ]
@@ -1059,8 +1060,98 @@ def _load_voice():
         print("[tts] voice not available:", _tts["error"], flush=True)
 
 
+# [patch-piper] natural voice: Piper neural text-to-speech (offline, runs well on a Raspberry Pi)
+PIPER_VOICE = os.environ.get("PIPER_VOICE", "en_US-lessac-medium")   # try en_US-amy-medium, en_US-ryan-high, en_GB-alba-medium
+PIPER_LENGTH = float(os.environ.get("PIPER_LENGTH", "1.0"))          # above 1.0 = slower, below 1.0 = faster
+PIPER_DIR = os.path.join(TTS_DIR, "piper")
+_piper = {"state": "loading", "error": "", "voice": None, "cache": {}}
+
+
+def _piper_urls():
+    lang, *mid, quality = PIPER_VOICE.split("-")             # en_US-lessac-medium -> en_US, lessac, medium
+    base = "https://huggingface.co/rhasspy/piper-voices/resolve/main/%s/%s/%s/%s/%s" % (
+        lang.split("_")[0], lang, "-".join(mid), quality, PIPER_VOICE)
+    return base + ".onnx", base + ".onnx.json"
+
+
+def _piper_download(model_path):
+    import shutil
+    import urllib.request
+    os.makedirs(PIPER_DIR, exist_ok=True)
+    for url, dest in zip(_piper_urls(), (model_path, model_path + ".json")):
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            continue
+        print("[tts] downloading", os.path.basename(dest), "(first time only)...", flush=True)
+        with urllib.request.urlopen(url, timeout=90) as r, open(dest + ".part", "wb") as f:
+            shutil.copyfileobj(r, f)
+        os.replace(dest + ".part", dest)                     # never leave a half-downloaded file behind
+
+
+def _load_piper():
+    try:
+        from piper import PiperVoice
+        model_path = os.path.join(PIPER_DIR, PIPER_VOICE + ".onnx")
+        _piper_download(model_path)
+        _piper["voice"] = PiperVoice.load(model_path)
+        _piper["state"] = "ready"
+        print("[tts] natural voice ready:", PIPER_VOICE, flush=True)
+    except Exception as e:
+        _piper.update(state="error", error="%s: %s" % (type(e).__name__, e))
+        print("[tts] natural voice not available:", _piper["error"], flush=True)
+
+
+def _piper_text(text):
+    import re
+    t = str(text).replace("&", " and ")
+    t = re.sub(r"[*_`#<>|~^\\]", " ", t)          # markdown/symbols are not spoken
+    return " ".join(t.split())[:400]
+
+
+def _piper_synthesize(text):
+    """Return the spoken text as a base64 WAV."""
+    import io
+    import wave
+    with _tts_lock:
+        if text in _piper["cache"]:
+            return _piper["cache"][text]
+        voice = _piper["voice"]
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            if hasattr(voice, "synthesize_wav"):             # piper-tts 1.3+
+                try:
+                    from piper import SynthesisConfig
+                    voice.synthesize_wav(text, w, syn_config=SynthesisConfig(length_scale=PIPER_LENGTH))
+                except ImportError:
+                    voice.synthesize_wav(text, w)
+            else:                                            # older piper-tts
+                voice.synthesize(text, w)
+        out = base64.b64encode(buf.getvalue()).decode()
+        _piper["cache"][text] = out
+        while len(_piper["cache"]) > 60:
+            _piper["cache"].pop(next(iter(_piper["cache"])))
+        return out
+
+
+def _piper_tts(text):
+    spoken = _piper_text(text)
+    if not spoken:
+        return {"ok": False, "message": "nothing to say."}
+    try:
+        import gevent                                        # real thread, so the video does not freeze
+        return {"ok": True, "wav": gevent.get_hub().threadpool.apply(_piper_synthesize, (spoken,))}
+    except Exception as e:
+        print("[tts] error:", repr(e))
+        return {"ok": False, "message": repr(e)}
+
+
+def _load_best_voice():
+    _load_piper()
+    if _piper["voice"] is None:                              # fall back to the old MMS voice
+        _load_voice()
+
+
 def load_voice():
-    threading.Thread(target=_load_voice, daemon=True).start()
+    threading.Thread(target=_load_best_voice, daemon=True).start()
 
 
 def _synthesize(text):
@@ -1096,6 +1187,10 @@ def _synthesize(text):
 
 @eel.expose
 def tts(text):
+    if _piper["voice"] is not None:                          # [patch-piper]
+        return _piper_tts(text)
+    if _piper["state"] == "loading":
+        return {"ok": False, "message": "the natural voice is still loading."}
     if _tts["state"] != "ready":
         why = _tts["error"] if _tts["state"] == "error" else "the voice is still loading."
         return {"ok": False, "message": why}
