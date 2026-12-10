@@ -126,6 +126,8 @@ BUZZER_PIN       = 18          # passive buzzer on GPIO18 (BCM numbering)
 BUZZER_FREQ      = 880         # Hz (gpiozero TonalBuzzer default range is 220-880)
 ALLOWED_DEFAULT  = ["person"]  # expected objects, everything else is "foreign"
 FOREIGN_FRAMES   = 10          # consecutive frames before the alarm starts  [patch-buzzer]
+ALARM_HOLD      = float(os.environ.get("ALARM_HOLD", "1.0"))   # buzzer stops this many seconds after the last foreign detection  [patch-alarm-stop]
+_alarm_log = {"on": False, "seen": 0.0}                                   # [patch-alarm-stop]
 ALARM_MIN_CONF   = float(os.environ.get("ALARM_MIN_CONF", "0.55"))   # weaker foreign detections get a box but no buzzer  [patch-buzzer]
 ALARM_UNKNOWN    = os.environ.get("ALARM_UNKNOWN", "on").lower() != "off"  # off = "unknown object" blobs never sound the buzzer  [patch-buzzer]
 
@@ -926,9 +928,18 @@ def process_loop():
 
         # alarm logic: foreign object must stay in view for a few frames
         has_foreign = any(d["foreign"] and (d["conf"] >= ALARM_MIN_CONF if d["cls"] != -1 else ALARM_UNKNOWN) for d in cached)  # [patch-buzzer]
+        _why = [d for d in cached if d["foreign"] and (d["conf"] >= ALARM_MIN_CONF if d["cls"] != -1 else ALARM_UNKNOWN)]  # [patch-alarm-stop]
+        if has_foreign:
+            _alarm_log["seen"] = time.time()
+            state["foreign_seen"] = _alarm_log["seen"]
         state["foreign_streak"] = state["foreign_streak"] + 1 if has_foreign else 0
         state["alarm"] = state["foreign_streak"] >= FOREIGN_FRAMES
 
+        if state["alarm"] and not _alarm_log["on"]:  # [patch-alarm-stop]
+            print("[alarm] ON  <- " + ", ".join("%s %.2f" % (d["label"], d["conf"]) for d in _why[:4]))
+        if not state["alarm"] and _alarm_log["on"]:
+            print("[alarm] OFF")
+        _alarm_log["on"] = state["alarm"]
         for d in cached:
             x1, y1, x2, y2 = d["box"]
             if d["foreign"]:
@@ -1127,7 +1138,8 @@ def buzzer_loop():
             print("Buzzer unavailable:", e)
     while state["running"]:
         now = time.time()
-        alarm = state["alarm"] and not state["muted"] and now > state["silence_until"]
+        alarm = (state["alarm"] and not state["muted"] and now > state["silence_until"]
+                 and now - state.get("foreign_seen", 0.0) < ALARM_HOLD)  # [patch-alarm-stop]
         if alarm or now < state["test_until"]:
             if bz:
                 bz.play(Tone(frequency=BUZZER_FREQ))
@@ -1136,6 +1148,11 @@ def buzzer_loop():
                 bz.stop()
             time.sleep(0.15)
         else:
+            if bz:                                    # [patch-alarm-stop] make sure the pin is released
+                try:
+                    bz.stop()
+                except Exception:
+                    pass
             time.sleep(0.1)
     if bz:
         bz.stop()
