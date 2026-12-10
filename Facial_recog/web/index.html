@@ -630,6 +630,26 @@ function micShow(a) {
   micStatus('Mic [' + '|'.repeat(bars) + '·'.repeat(10 - bars) + '] ' + mic.device + ' · ' + note);
 }
 
+/* [patch-speak] browser-speech: speak on this device */
+let botQuietAt = 0, speechWarned = false, botUtterance = null;
+const botTalking = () => Date.now() < botQuietAt;
+function speechProblem(why) {
+  botQuietAt = 0;
+  if (!speechWarned) { speechWarned = true; botLog('bot', 'This browser could not speak (' + why + '). Check the volume, or try Edge or Chrome.'); }
+}
+botSay = function (text) {
+  botLog('bot', text);
+  if (!voiceEnabled) return;
+  if (!window.speechSynthesis) { speechProblem('not supported'); return; }
+  speechSynthesis.cancel();
+  const u = botUtterance = new SpeechSynthesisUtterance(text);   // kept in a variable so onend still fires
+  u.lang = 'en-US';
+  botQuietAt = Date.now() + 1500 + text.length * 90;             // upper limit in case the browser never says it ended
+  u.onend = () => { if (u === botUtterance) botQuietAt = Date.now() + 500; };
+  u.onerror = e => { if (u === botUtterance && e.error !== 'interrupted' && e.error !== 'canceled') speechProblem(e.error); };
+  speechSynthesis.speak(u);
+};
+
 async function micStart() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     botLog('bot', 'The browser blocks the microphone on this address. Open the https:// link printed by python app.py.');
@@ -652,12 +672,14 @@ async function micStart() {
         if (pos >= step) { pos -= step; out.push(Math.max(-1, Math.min(1, sum / n)) * 32767); sum = 0; n = 0; }
       }
       if (out.length < 4000 || mic !== m) return;          // send about 4 times a second
-      const bytes = new Uint8Array(new Int16Array(out).buffer);
+      const pcm = new Int16Array(out), talking = botTalking();
+      if (talking) pcm.fill(0);
+      const bytes = new Uint8Array(pcm.buffer);
       out = [];
       eel.mic_audio(m.id, btoa(String.fromCharCode.apply(null, bytes)))().then(a => {
         if (mic !== m) return;
         if (!a.ok) { micStop(); botLog('bot', 'The microphone session ended. Press Start listening again.'); }
-        else { micShow(a); if (a.text) runCommand(a.text); }
+        else { micShow(talking ? { ...a, paused: true } : a); if (a.text && !talking) runCommand(a.text); }
       });
     };
     src.connect(node);
