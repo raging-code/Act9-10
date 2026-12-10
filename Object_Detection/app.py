@@ -223,7 +223,7 @@ lock = threading.Lock()          # protects `state`
 frame_lock = threading.Lock()    # protects `latest`
 latest = {"frame": None, "seq": 0}
 state = {
-    "cam_index": CAM_INDEX, "conf": 0.55, "detect": True,
+    "cam_index": CAM_INDEX, "conf": 0.6, "detect": True,
     "reopen": True, "running": True,
     "status": "Starting camera...",
     "frame_id": 0, "image": "", "detections": [], "fps": 0.0,

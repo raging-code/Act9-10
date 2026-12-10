@@ -186,7 +186,7 @@ td .sw{display:inline-block;margin-right:9px}
         <img id="video" alt="Live camera feed with detected objects" hidden>
         <div class="vf-msg" id="video-msg">Waiting for the camera to start…</div>
         <div class="hud live" id="live-tag"><i></i><span id="live-text">Offline</span></div>
-        <div class="hud model">SSD-MobileNet</div>
+        <div class="hud model">EfficientDet-Lite1</div>
       </div>
       <div class="throughput">
         <span>Throughput</span>
@@ -206,8 +206,8 @@ td .sw{display:inline-block;margin-right:9px}
       <div class="blk">
         <div class="h">Camera</div>
         <select id="cam-select" aria-label="Camera"></select>
-        <label class="f" for="conf">Minimum confidence <span id="conf-val">55%</span></label>
-        <input type="range" id="conf" min="10" max="95" value="55">
+        <label class="f" for="conf">Minimum confidence <span id="conf-val">60%</span></label>
+        <input type="range" id="conf" min="10" max="95" value="60">
       </div>
 
       <div class="blk">

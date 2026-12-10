@@ -18,6 +18,10 @@
  *   7. Friendly error  -> clear message instead of a traceback when a model file is missing.
  *   8. Fewer false hits-> (Object_Detection) tiny boxes are ignored and a detection is only shown /
  *                         counted / alarmed when it appears in 3 of the last 5 frames.
+ *  11. Honest badge   -> (Object_Detection page) the corner badge showed "SSD-MobileNet" no matter
+ *                         what; it now shows the model that is really installed.
+ *  12. Confidence 60%  -> default minimum confidence 0.55 -> 0.60 (change with --conf=NN, 10-95).
+ *                         The slider on the page still overrides it.
  *  10. Better model   -> (Object_Detection) installs EfficientDet-Lite (more accurate than the old
  *                         2018 SSD MobileNet). Choose with:  node patch.mjs --model=lite0|lite1|lite2|ssd
  *                         (default lite1; lite0 = fastest, lite2 = most accurate, ssd = the old model).
@@ -51,6 +55,9 @@ const EFFDET = {
 };
 const argModel = (process.argv.find((a) => a.startsWith("--model=")) || "").split("=")[1];
 const MODEL = argModel || "lite1";
+const NAMES = { lite0: "EfficientDet-Lite0", lite1: "EfficientDet-Lite1", lite2: "EfficientDet-Lite2", ssd: "SSD-MobileNet" };
+const argConf = Number((process.argv.find((a) => a.startsWith("--conf=")) || "").split("=")[1]);
+const CONF = Number.isFinite(argConf) && argConf >= 10 && argConf <= 95 ? Math.round(argConf) : 60;
 if (MODEL !== "ssd" && !EFFDET[MODEL]) {
   console.error(`Unknown --model=${MODEL}. Use one of: lite0, lite1, lite2, ssd`);
   process.exit(1);
@@ -383,6 +390,15 @@ if (fs.existsSync(path.join(od, "app.py"))) {
       },
     ],
     [
+      `default minimum confidence ${CONF}%`,
+      (t) => {
+        const re = /"conf": 0\.\d+,/;
+        if (!re.test(t)) return null;
+        const want = `"conf": ${CONF / 100},`;
+        return t.match(re)[0] === want ? "already" : t.replace(re, () => want);
+      },
+    ],
+    [
       "friendly error when a model file is missing",
       (t) => {
         if (t.includes(`${MARK} model-check`)) return "already";
@@ -399,7 +415,27 @@ if (fs.existsSync(path.join(od, "app.py"))) {
   const html = path.join(od, "web", "index.html");
   if (fs.existsSync(html)) {
     const RED = "#ff3c3c";
+    const active = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim() : MODEL;
     patchFile(html, [
+      [
+        "corner badge shows the model that is really installed",
+        (t) => {
+          const re = /<div class="hud model">[^<]*<\/div>/;
+          if (!re.test(t)) return null;
+          const want = `<div class="hud model">${NAMES[active] || active}</div>`;
+          return t.match(re)[0] === want ? "already" : t.replace(re, () => want);
+        },
+      ],
+      [
+        `default confidence slider ${CONF}%`,
+        (t) => {
+          const reIn = /(id="conf" min="10" max="95" value=")\d+(")/;
+          const reVal = /(<span id="conf-val">)\d+(%<\/span>)/;
+          if (!reIn.test(t) || !reVal.test(t)) return null;
+          const out = t.replace(reIn, (m, a, b) => a + CONF + b).replace(reVal, (m, a, b) => a + CONF + b);
+          return out === t ? "already" : out;
+        },
+      ],
       [
         "side panel shows foreign objects in red (same as the box on the video)",
         (t) => {
