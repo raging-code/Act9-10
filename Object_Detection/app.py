@@ -225,7 +225,7 @@ lock = threading.Lock()          # protects `state`
 frame_lock = threading.Lock()    # protects `latest`
 latest = {"frame": None, "seq": 0}
 state = {
-    "cam_index": CAM_INDEX, "conf": 0.6, "detect": True,
+    "cam_index": CAM_INDEX, "conf": 0.45, "detect": True,
     "reopen": True, "running": True,
     "status": "Starting camera...",
     "frame_id": 0, "image": "", "detections": [], "fps": 0.0,
@@ -337,8 +337,178 @@ def detect_raw(frame, conf_thr):
     return results
 
 
+# [patch-detect] begin
+# Better detection: letterbox + gray margin (objects cut by the frame edge), mirrored/tilted extra pass (tilted objects),
+# all passes merged with NMS. Env: DETECT_TTA=off, DETECT_PAD, DETECT_TILT, DETECT_LEGACY=1
+DETECT_LEGACY  = os.environ.get("DETECT_LEGACY") == "1"
+DETECT_TTA     = os.environ.get("DETECT_TTA", "auto").lower()
+DETECT_PAD     = max(0.0, min(0.4, float(os.environ.get("DETECT_PAD", "0.12"))))
+DETECT_TILT    = float(os.environ.get("DETECT_TILT", "15"))
+DETECT_MIN_FPS = 3.0                 # the extra pass is skipped while the frame rate is below this
+_FRAME_WH = [CAM_W, CAM_H]
+_pass_no = [0]
+_new_failed = [False]
+
+
+def _letterbox(frame):
+    """Keep the aspect ratio and put the frame in the middle of a gray square with a margin all around."""
+    h, w = frame.shape[:2]
+    s = min(IN_W / (w * (1 + 2 * DETECT_PAD)), IN_H / (h * (1 + 2 * DETECT_PAD)))
+    nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+    ox, oy = (IN_W - nw) // 2, (IN_H - nh) // 2
+    canvas = np.full((IN_H, IN_W, 3), 127, np.uint8)
+    canvas[oy:oy + nh, ox:ox + nw] = cv2.cvtColor(cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA),
+                                                  cv2.COLOR_BGR2RGB)
+    return canvas, (ox, oy, nw / w, nh / h)
+
+
+def _apply_variant(canvas, variant):
+    kind, angle = variant
+    if kind == "flip":
+        return np.ascontiguousarray(canvas[:, ::-1]), None
+    if kind == "rot":
+        m = cv2.getRotationMatrix2D((IN_W / 2.0, IN_H / 2.0), angle, 1.0)
+        img = cv2.warpAffine(canvas, m, (IN_W, IN_H), flags=cv2.INTER_LINEAR, borderValue=(127, 127, 127))
+        return img, cv2.invertAffineTransform(m)
+    return canvas, None
+
+
+def _to_frame(boxes, variant, inv, geom, w, h):
+    """Boxes [x1,y1,x2,y2] in model-input pixels -> frame pixels (undo variant, margin and scale, clamp)."""
+    if len(boxes) == 0:
+        return boxes.reshape(0, 4)
+    b = boxes.astype(np.float32).copy()
+    if variant[0] == "flip":
+        b[:, [0, 2]] = IN_W - b[:, [2, 0]]
+    elif variant[0] == "rot":
+        corners = np.stack([b[:, [0, 1]], b[:, [2, 1]], b[:, [2, 3]], b[:, [0, 3]]], 1)    # N,4,2
+        pts = corners @ inv[:, :2].T + inv[:, 2]
+        b = np.concatenate([pts.min(1), pts.max(1)], 1)
+    ox, oy, sx, sy = geom
+    b[:, [0, 2]] = (b[:, [0, 2]] - ox) / sx
+    b[:, [1, 3]] = (b[:, [1, 3]] - oy) / sy
+    b[:, [0, 2]] = b[:, [0, 2]].clip(0, w)
+    b[:, [1, 3]] = b[:, [1, 3]].clip(0, h)
+    return b
+
+
+def _infer(img, conf_thr):
+    """Run the model on an RGB uint8 square. Returns boxes (model-input px), scores, class ids."""
+    data = np.expand_dims(img, 0)
+    if IS_FLOAT:
+        data = (data.astype(np.float32) - 127.5) / 127.5
+    elif in_det["dtype"] == np.int8:
+        data = (data.astype(np.int16) - 128).astype(np.int8)
+    interpreter.set_tensor(in_det["index"], data)
+    interpreter.invoke()
+    empty = (np.zeros((0, 4), np.float32), np.zeros(0, np.float32), np.zeros(0, np.int32))
+    if not RAW:                                                  # model with built-in NMS
+        boxes = interpreter.get_tensor(out_det[OUT_BOXES]["index"])[0]
+        classes = interpreter.get_tensor(out_det[OUT_CLASSES]["index"])[0]
+        scores = interpreter.get_tensor(out_det[OUT_SCORES]["index"])[0]
+        keep = scores >= conf_thr
+        if not keep.any():
+            return empty
+        b = boxes[keep]                                          # [ymin, xmin, ymax, xmax], 0..1
+        return (np.stack([b[:, 1] * IN_W, b[:, 0] * IN_H, b[:, 3] * IN_W, b[:, 2] * IN_H], 1).astype(np.float32),
+                scores[keep].astype(np.float32), classes[keep].astype(np.int32))
+    raw_boxes = _deq(BOX_I, interpreter.get_tensor(out_det[BOX_I]["index"])[0])
+    raw_cls = _deq(CLS_I, interpreter.get_tensor(out_det[CLS_I]["index"])[0])
+    if raw_cls.min() < 0 or raw_cls.max() > 1:
+        raw_cls = 1 / (1 + np.exp(-raw_cls))
+    best = raw_cls.max(1)
+    idx = np.where(best > conf_thr)[0]
+    if idx.size == 0:
+        return empty
+    if idx.size > MAX_CANDIDATES:
+        idx = idx[np.argsort(best[idx])[::-1][:MAX_CANDIDATES]]
+    if RAW_BOX_ORDER == "xywh":
+        tx, ty, tw, th = raw_boxes[idx].T
+    else:
+        ty, tx, th, tw = raw_boxes[idx].T
+    ya, xa, ha, wa = ANCHORS[idx].T
+    yc, xc = ty * ha + ya, tx * wa + xa
+    hh, ww = np.exp(np.clip(th, None, 4.1)) * ha, np.exp(np.clip(tw, None, 4.1)) * wa
+    boxes = np.stack([xc - ww / 2, yc - hh / 2, xc + ww / 2, yc + hh / 2], 1).astype(np.float32)
+    return boxes, best[idx].astype(np.float32), raw_cls[idx].argmax(1).astype(np.int32)
+
+
+def _box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _inside(a, b):
+    """True when most of box a lies inside box b, or most of b inside a."""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    small = max(min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1])), 1e-6)
+    return inter / small > 0.7
+
+
+def _variants():
+    """Normal pass every frame, plus one extra pass (mirror / tilt right / tilt left) when the frame rate allows it."""
+    out = [("none", 0.0)]
+    fps = state.get("fps", 0.0)
+    if DETECT_TTA != "off" and (fps == 0 or fps >= DETECT_MIN_FPS):
+        extra = [("flip", 0.0), ("rot", DETECT_TILT), ("rot", -DETECT_TILT)]
+        out.append(extra[_pass_no[0] % len(extra)])
+        _pass_no[0] += 1
+    return out
+
+
+def _detect_new(frame, conf_thr):
+    h, w = frame.shape[:2]
+    _FRAME_WH[0], _FRAME_WH[1] = w, h
+    canvas, geom = _letterbox(frame)
+    all_b, all_s, all_c, all_t = [], [], [], []
+    for variant in _variants():
+        img, inv = _apply_variant(canvas, variant)
+        b, s, c = _infer(img, conf_thr)
+        b = _to_frame(b, variant, inv, geom, w, h)
+        all_b.append(b)
+        all_s.append(s)
+        all_c.append(c)
+        all_t.append(np.full(len(s), variant[0] == "rot"))
+    boxes, scores, cls, tilted = (np.concatenate(a) for a in (all_b, all_s, all_c, all_t))
+    ok = ((boxes[:, 2] - boxes[:, 0]) >= 2) & ((boxes[:, 3] - boxes[:, 1]) >= 2)
+    boxes, scores, cls, tilted = boxes[ok], scores[ok], cls[ok], tilted[ok]
+    results = []
+    for c in np.unique(cls):
+        name = label_for(int(c))
+        if name == "???":
+            continue
+        m = np.where(cls == c)[0]
+        pb, ps = boxes[m][~tilted[m]], scores[m][~tilted[m]]      # normal + mirrored passes: exact boxes
+        tb, ts = boxes[m][tilted[m]], scores[m][tilted[m]]        # tilted pass: loose boxes, only used for objects the others missed
+        keep_b = [pb[k] for k in nms_np(pb, ps, NMS_IOU)] if len(pb) else []
+        keep_s = [ps[k] for k in nms_np(pb, ps, NMS_IOU)] if len(pb) else []
+        for k in (nms_np(tb, ts, NMS_IOU) if len(tb) else []):
+            if any(_box_iou(tb[k], kb) > 0.2 or _inside(tb[k], kb) for kb in keep_b):
+                continue                                           # same object as a box we already have
+            keep_b.append(tb[k])
+            keep_s.append(ts[k])
+        for kb, ks in zip(keep_b, keep_s):
+            x1, y1, x2, y2 = kb.astype(int)
+            results.append({"label": name, "conf": round(float(ks), 2), "cls": int(c),
+                            "foreign": name.lower() not in state["allowed"],
+                            "box": (int(x1), int(y1), int(x2), int(y2))})
+    return results
+
+
 def detect(frame, conf_thr):
+    if not DETECT_LEGACY and not _new_failed[0]:
+        try:
+            return _detect_new(frame, conf_thr)
+        except Exception as e:
+            _new_failed[0] = True                                # never spam the log: use the old code from now on
+            print("[detect] new detection failed, using the old code:", repr(e), flush=True)
     return detect_raw(frame, conf_thr) if RAW else detect_post(frame, conf_thr)
+# [patch-detect] end
 
 
 def draw_box(frame, x1, y1, x2, y2, label, color):
@@ -439,7 +609,7 @@ def capture_loop():
 
 # [patch.mjs] confirm-filter
 from collections import deque
-CONFIRM_WINDOW, CONFIRM_HITS = 5, 3    # a detection must show up in 3 of the last 5 frames
+CONFIRM_WINDOW, CONFIRM_HITS = 5, 2    # a detection must show up in 2 of the last 5 frames  [patch-detect]
 MIN_BOX_FRAC = 0.01                    # ignore boxes smaller than 1% of the frame
 _hist = deque(maxlen=CONFIRM_WINDOW)
 
@@ -452,11 +622,20 @@ def _iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
+def _big_enough(d, frame_area):                             # [patch-detect] partial objects at the frame edge may be smaller
+    if d["label"] == "unknown object":
+        return True
+    x1, y1, x2, y2 = d["box"]
+    area = (x2 - x1) * (y2 - y1)
+    fw, fh = _FRAME_WH
+    at_edge = x1 <= 3 or y1 <= 3 or x2 >= fw - 3 or y2 >= fh - 3
+    return area >= (0.002 if at_edge else MIN_BOX_FRAC) * frame_area
+
+
 def confirm(dets, frame_area):
     """Drop tiny boxes and one-frame ghosts: keep a detection only if the same label was seen
     at roughly the same place in enough of the recent frames."""
-    dets = [d for d in dets
-            if d["label"] == "unknown object" or (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]) >= MIN_BOX_FRAC * frame_area]  # [patch-register] unknown-min-size
+    dets = [d for d in dets if _big_enough(d, frame_area)]    # [patch-detect]
     _hist.append(dets)
     return [d for d in dets
             if sum(any(p["label"] == d["label"] and _iou(p["box"], d["box"]) > 0.3 for p in past)
