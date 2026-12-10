@@ -229,7 +229,7 @@ td .sw{display:inline-block;margin-right:9px}
         <div class="up-box">
           <div class="h" style="font-size:15px">Or register from photos <span id="up-state">0 / 3</span></div>
           <div class="hint">Upload 1 to 3 clear photos of one person (face looking at the camera works best).</div>
-          <input type="file" id="up-files" accept="image/*,.heic,.heif" multiple hidden>
+          <input type="file" id="up-files" accept="image/*,.jpg,.jpeg,.jfif,.pjpeg,.pjp,.png,.apng,.gif,.webp,.bmp,.dib,.avif,.svg,.ico,.cur,.tif,.tiff,.heic,.heif,.hif,.jp2,.j2k,.jpx,.jxl,.ppm,.pgm,.pbm,.pnm,.tga,.pcx,.dds,.icns" multiple hidden>
           <div class="btnrow" style="margin-bottom:6px"><button class="btn" id="up-pick">Choose photos</button></div>
           <div class="up-thumbs" id="up-thumbs"></div>
           <div class="row-in">
@@ -533,6 +533,25 @@ function upMsg(text, good) {
   $('up-msg').style.color = good === undefined ? '' : good ? 'var(--lime)' : '#ffb3b3';
 }
 const upIsHeic = f => /\.(heic|heif)$/i.test(f.name) || /^image\/hei[cf]/i.test(f.type);   /* [patch-heic] */
+/* [patch-anyimage] any image type */
+const UP_EXT = /\.(jpe?g|jfif|pjpeg|pjp|png|apng|gif|webp|bmp|dib|avif|svgz?|ico|cur|tiff?|heic|heif|hif|jp2|j2k|jpx|jxl|ppm|pgm|pbm|pnm|tga|pcx|dds|icns)$/i;
+const UP_BROWSER = /\.(jpe?g|jfif|pjpeg|pjp|png|apng|gif|webp|bmp|dib|avif|svgz?|ico|cur)$/i;   // browsers open these themselves
+const upIsImage = f => /^image\//i.test(f.type) || UP_EXT.test(f.name);
+const upNeedsServer = f => upIsHeic(f) || /^image\/(tiff?|jp2|jpx|jxl|x-tga|x-portable|x-pcx|vnd\.ms-dds|x-icns)/i.test(f.type)
+  || (!UP_BROWSER.test(f.name) && !/^image\/(jpeg|png|gif|webp|bmp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon|apng)$/i.test(f.type));
+function upReadDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('could not read the file'));
+    reader.readAsDataURL(file);
+  });
+}
+async function upServerConvert(file) {
+  const r = await eel.convert_image(await upReadDataUrl(file))();
+  if (!r.ok) throw new Error(file.name + ': ' + r.message);
+  return r.image;
+}
 async function upConvert(entry) {
   try {
     const data = await new Promise((resolve, reject) => {
@@ -541,7 +560,7 @@ async function upConvert(entry) {
       reader.onerror = () => reject(new Error('could not read the file'));
       reader.readAsDataURL(entry.file);
     });
-    const r = await eel.convert_heic(data)();
+    const r = await eel.convert_image(data)();
     if (!r.ok) throw new Error(r.message);
     entry.url = entry.jpeg = r.image;
   } catch (e) {
@@ -553,12 +572,12 @@ async function upConvert(entry) {
 function upAdd(files) {
   let skipped = 0;
   for (const file of files) {
-    const heic = upIsHeic(file);
-    if (!heic && !file.type.startsWith('image/')) { skipped++; continue; }
+    if (!upIsImage(file)) { skipped++; continue; }
     if (upFiles.length >= UP_MAX) { upMsg('Only ' + UP_MAX + ' photos can be used. Remove one to add another.', false); break; }
-    const entry = { file, url: heic ? '' : URL.createObjectURL(file) };
+    const server = upNeedsServer(file);
+    const entry = { file, url: server ? '' : URL.createObjectURL(file) };
     upFiles.push(entry);
-    if (heic) upConvert(entry);
+    if (server) upConvert(entry);
   }
   if (skipped) upMsg(skipped + ' file(s) skipped: not an image.', false);
   upRender();
@@ -588,7 +607,7 @@ async function upSubmit() {
   upMsg('Analysing ' + upFiles.length + ' photo(s)…');
   try {
     const images = [];
-    for (const f of upFiles) images.push(f.jpeg || await upToDataUrl(f.file));
+    for (const f of upFiles) images.push(f.jpeg || await upToDataUrl(f.file).catch(() => upServerConvert(f.file)));
     const r = await eel.register_face_from_images(name, images)();
     upMsg([r.message].concat(r.notes || []).join(' '), r.ok);
     if (r.ok) {

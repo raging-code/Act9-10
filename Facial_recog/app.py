@@ -26,6 +26,7 @@ PACKAGES = [   # (import name(s), pip spec, required, optional check code)
     ("numpy", "numpy", True, None),
     ("gpiozero", "gpiozero", False, None),          # buzzer (optional)
     ("vosk", "vosk", False, None),                  # offline voice (optional)
+    ("PIL", "pillow", False, None),                 # any image format (TIFF, ...)
     ("pillow_heif", "pillow-heif", False, None),  # HEIC photos
     ("torch", "torch", False, None),                # Activity 8 voice (MMS-TTS)
     ("transformers", "transformers", False, None),
@@ -460,7 +461,10 @@ def _decode_upload(data):
     if s.startswith("data:") and "," in s[:200]:
         s = s.split(",", 1)[1]
     raw = base64.b64decode(s)
-    return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:                                  # [patch-anyimage] odd format: let Pillow convert it
+        img = cv2.imdecode(np.frombuffer(base64.b64decode(_any_to_jpeg(raw).split(",", 1)[1]), np.uint8), cv2.IMREAD_COLOR)
+    return img
 
 
 # [patch-heic] browsers cannot open HEIC, so the Pi turns it into a JPEG
@@ -497,6 +501,57 @@ def convert_heic(data):
     except Exception as e:
         print("[heic]", repr(e))
         return {"ok": False, "message": "This HEIC photo could not be read."}
+
+
+# [patch-anyimage] Pillow turns any image format (TIFF, HEIC, JPEG 2000, TGA, ...) into a JPEG
+def _any_to_jpeg(raw):
+    import io
+    from PIL import Image, ImageOps
+    try:                                                   # HEIC/HEIF support is optional
+        from pillow_heif import register_heif_opener
+        register_heif_opener()
+    except Exception:
+        pass
+    img = Image.open(io.BytesIO(raw))
+    try:
+        img.seek(0)                                        # animated GIF/WebP/TIFF: first frame only
+    except Exception:
+        pass
+    img = ImageOps.exif_transpose(img)                     # keep phone photos upright
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")                         # transparent PNG/GIF: put it on white, not black
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        img = bg
+    else:
+        img = img.convert("RGB")
+    img.thumbnail((UPLOAD_MAX_SIDE, UPLOAD_MAX_SIDE))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=90)
+    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+@eel.expose
+def convert_image(data):
+    if importlib.util.find_spec("PIL") is None:
+        return {"ok": False, "message": "Image support is not installed. Restart python app.py with internet."}
+    try:
+        import gevent                                      # real thread, so the video does not freeze
+        raw = base64.b64decode(str(data).split(",", 1)[-1])
+        def attempt():                                     # catch inside the thread: no scary traceback
+            try:
+                return True, _any_to_jpeg(raw)
+            except Exception as e:
+                return False, repr(e)
+
+        ok, value = gevent.get_hub().threadpool.apply(attempt)
+        if ok:
+            return {"ok": True, "image": value}
+        print("[image]", value)
+        return {"ok": False, "message": "This file could not be read as an image."}
+    except Exception as e:
+        print("[image]", repr(e))
+        return {"ok": False, "message": "This file could not be read as an image."}
 
 
 @eel.expose
