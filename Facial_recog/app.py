@@ -26,6 +26,7 @@ PACKAGES = [   # (import name(s), pip spec, required, optional check code)
     ("numpy", "numpy", True, None),
     ("gpiozero", "gpiozero", False, None),          # buzzer (optional)
     ("vosk", "vosk", False, None),                  # offline voice (optional)
+    ("pillow_heif", "pillow-heif", False, None),  # HEIC photos
     ("torch", "torch", False, None),                # Activity 8 voice (MMS-TTS)
     ("transformers", "transformers", False, None),
 ]
@@ -460,6 +461,42 @@ def _decode_upload(data):
         s = s.split(",", 1)[1]
     raw = base64.b64decode(s)
     return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+
+
+# [patch-heic] browsers cannot open HEIC, so the Pi turns it into a JPEG
+def _heic_to_jpeg(raw):
+    import io
+    from PIL import Image, ImageOps
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")     # keep phone photos upright
+    img.thumbnail((UPLOAD_MAX_SIDE, UPLOAD_MAX_SIDE))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=90)
+    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+@eel.expose
+def convert_heic(data):
+    if importlib.util.find_spec("pillow_heif") is None:
+        return {"ok": False, "message": "HEIC support is not installed. Restart python app.py with internet."}
+    try:
+        import gevent                                      # real thread, so the video does not freeze
+        raw = base64.b64decode(str(data).split(",", 1)[-1])
+        def attempt():                                     # catch inside the thread: no scary traceback
+            try:
+                return True, _heic_to_jpeg(raw)
+            except Exception as e:
+                return False, repr(e)
+
+        ok, value = gevent.get_hub().threadpool.apply(attempt)
+        if ok:
+            return {"ok": True, "image": value}
+        print("[heic]", value)
+        return {"ok": False, "message": "This HEIC photo could not be read."}
+    except Exception as e:
+        print("[heic]", repr(e))
+        return {"ok": False, "message": "This HEIC photo could not be read."}
 
 
 @eel.expose

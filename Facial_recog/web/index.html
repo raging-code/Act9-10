@@ -229,7 +229,7 @@ td .sw{display:inline-block;margin-right:9px}
         <div class="up-box">
           <div class="h" style="font-size:15px">Or register from photos <span id="up-state">0 / 3</span></div>
           <div class="hint">Upload 1 to 3 clear photos of one person (face looking at the camera works best).</div>
-          <input type="file" id="up-files" accept="image/*" multiple hidden>
+          <input type="file" id="up-files" accept="image/*,.heic,.heif" multiple hidden>
           <div class="btnrow" style="margin-bottom:6px"><button class="btn" id="up-pick">Choose photos</button></div>
           <div class="up-thumbs" id="up-thumbs"></div>
           <div class="row-in">
@@ -524,20 +524,41 @@ const UP_MAX = 3;
 let upFiles = [];                                   // [{file, url}]
 function upRender() {
   $('up-thumbs').innerHTML = upFiles.map((f, i) =>
-    `<figure><img alt="Photo ${i + 1}" src="${f.url}"><button type="button" data-up-del="${i}" aria-label="Remove photo ${i + 1}">×</button></figure>`).join('');
+    `<figure>${f.url ? `<img alt="Photo ${i + 1}" src="${f.url}">` : '<span class="hint">Converting…</span>'}<button type="button" data-up-del="${i}" aria-label="Remove photo ${i + 1}">×</button></figure>`).join('');
   $('up-state').innerText = upFiles.length + ' / ' + UP_MAX;
-  $('up-btn').disabled = upFiles.length === 0;
+  $('up-btn').disabled = upFiles.length === 0 || upFiles.some(f => !f.url);
 }
 function upMsg(text, good) {
   $('up-msg').innerText = text;
   $('up-msg').style.color = good === undefined ? '' : good ? 'var(--lime)' : '#ffb3b3';
 }
+const upIsHeic = f => /\.(heic|heif)$/i.test(f.name) || /^image\/hei[cf]/i.test(f.type);   /* [patch-heic] */
+async function upConvert(entry) {
+  try {
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('could not read the file'));
+      reader.readAsDataURL(entry.file);
+    });
+    const r = await eel.convert_heic(data)();
+    if (!r.ok) throw new Error(r.message);
+    entry.url = entry.jpeg = r.image;
+  } catch (e) {
+    upFiles = upFiles.filter(f => f !== entry);
+    upMsg(entry.file.name + ': ' + (e.message || e), false);
+  }
+  upRender();
+}
 function upAdd(files) {
   let skipped = 0;
   for (const file of files) {
-    if (!file.type.startsWith('image/')) { skipped++; continue; }
+    const heic = upIsHeic(file);
+    if (!heic && !file.type.startsWith('image/')) { skipped++; continue; }
     if (upFiles.length >= UP_MAX) { upMsg('Only ' + UP_MAX + ' photos can be used. Remove one to add another.', false); break; }
-    upFiles.push({ file, url: URL.createObjectURL(file) });
+    const entry = { file, url: heic ? '' : URL.createObjectURL(file) };
+    upFiles.push(entry);
+    if (heic) upConvert(entry);
   }
   if (skipped) upMsg(skipped + ' file(s) skipped: not an image.', false);
   upRender();
@@ -562,11 +583,12 @@ async function upSubmit() {
   const name = $('up-name').value.trim();
   if (!name) { upMsg('Type a name first.', false); $('up-name').focus(); return; }
   if (!upFiles.length) { upMsg('Choose 1 to 3 photos first.', false); return; }
+  if (upFiles.some(f => !f.url)) { upMsg('Still converting a photo. Try again in a moment.', false); return; }
   $('up-btn').disabled = true; $('up-pick').disabled = true;
   upMsg('Analysing ' + upFiles.length + ' photo(s)…');
   try {
     const images = [];
-    for (const f of upFiles) images.push(await upToDataUrl(f.file));
+    for (const f of upFiles) images.push(f.jpeg || await upToDataUrl(f.file));
     const r = await eel.register_face_from_images(name, images)();
     upMsg([r.message].concat(r.notes || []).join(' '), r.ok);
     if (r.ok) {
