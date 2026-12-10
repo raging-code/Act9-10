@@ -394,18 +394,18 @@ $('up-name').addEventListener('keydown', e => { if (e.key === 'Enter') upSubmit(
 
 
 // ---------------------------------------------------------------- unknown objects (Object_Detection)
-const OD_UNKNOWN = `${PY} unknown-objects
+const OD_UNKNOWN_CORE = `${PY} unknown-objects
 UNKNOWN_LABEL = "unknown object"
-UNKNOWN_DIFF = 35               # grey-level change (0-255) that counts as "different from the empty scene"
-UNKNOWN_MIN_FRAC = 0.012        # a changed area must cover at least 1.2% of the frame
+UNKNOWN_COLOUR_DIFF = 40        # colour change (0-255, strongest of B/G/R) that counts as "different from the empty scene"
+UNKNOWN_MIN_FRAC = 0.004        # a changed area must cover at least 0.4% of the frame (a coin is ~1%)
 UNKNOWN_COVERED = 0.4           # ignore it if a recognised object already covers this much of it
 BG_FRAMES = 15                  # frames averaged to learn the empty scene
 _bg = {"img": None, "acc": None, "n": 0, "learning": False}
 
 
 def _bg_prep(frame):
-    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return cv2.GaussianBlur(g, (21, 21), 0).astype(np.float32)
+    small = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)   # half size = 4x faster on a Pi
+    return cv2.GaussianBlur(small, (9, 9), 0).astype(np.float32)        # colour, so a red brush on a dark mat is seen
 
 
 def _bg_status():
@@ -435,19 +435,20 @@ def _with_unknown(frame, dets):
 def unknown_blobs(frame, dets):
     h, w = frame.shape[:2]
     cur, ref = _bg_prep(frame), _bg["img"]
+    k = 2.0                                          # the comparison runs at half size
     if cur.shape != ref.shape:                      # camera / resolution changed: scene must be re-learned
         return []
     diff = cur - ref
-    diff = np.abs(diff - np.median(diff))           # ignore a global brightness shift (auto exposure)
-    mask = (diff > UNKNOWN_DIFF).astype(np.uint8) * 255
+    diff = np.abs(diff - np.median(diff[::2, ::2].reshape(-1, 3), axis=0))   # ignore a global brightness shift
+    mask = (diff.max(axis=2) > UNKNOWN_COLOUR_DIFF).astype(np.uint8) * 255
     if mask.mean() / 255.0 > 0.5:                   # most of the image changed: camera moved or lights flipped
         return []
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     out = []
     for c in cnts:
-        x, y, bw, bh = cv2.boundingRect(c)
+        x, y, bw, bh = [int(v * k) for v in cv2.boundingRect(c)]    # back to full-frame pixels
         area = bw * bh
         if area < UNKNOWN_MIN_FRAC * w * h:
             continue
@@ -459,12 +460,14 @@ def unknown_blobs(frame, dets):
             covered = max(covered, ix * iy / float(area))
         if covered >= UNKNOWN_COVERED:
             continue
-        out.append({"label": UNKNOWN_LABEL, "conf": round(float(cv2.contourArea(c)) / area, 2), "cls": -1,
+        out.append({"label": UNKNOWN_LABEL, "conf": round(float(cv2.contourArea(c)) * k * k / area, 2), "cls": -1,
                     "foreign": True, "box": (int(x), int(y), int(x + bw), int(y + bh))})
     return out
 
 
-@eel.expose
+`;
+
+const OD_UNKNOWN_API = `@eel.expose
 def learn_background():
     """Memorise the empty scene (keep the camera view free of the things you want to catch)."""
     if not state["detect"]:
@@ -480,6 +483,7 @@ def forget_background():
 
 
 `;
+const OD_UNKNOWN = OD_UNKNOWN_CORE + OD_UNKNOWN_API;
 
 const OD_UNKNOWN_BTN = `<button class="btn" id="bg-btn">Learn empty scene</button>
         <div class="hint" id="bg-hint" style="flex-basis:100%;margin:0">Unknown objects: point the camera at the empty area and press Learn empty scene. Anything new that the model cannot name is then boxed in red.</div>`;
@@ -506,6 +510,34 @@ function registerEvent(id) {
     if (r.ok) resolveEvent(id, 'verified');
   });
 }
+
+`;
+
+
+const OD_BG_BLOCK = `
+      <div class="blk" id="bg-blk"><!-- ${HTML} unknown-objects-top -->
+        <div class="h">Unknown objects <span id="bg-state">Off</span></div>
+        <button class="btn go" id="bg-btn-top" style="width:100%">Learn empty scene</button>
+        <div class="hint" id="bg-hint-top" style="margin:8px 0 0">Remove the objects you want to catch from the camera view, press this, then put them back.</div>
+      </div>`;
+
+const OD_BG_HUD = `
+        <div class="hud" id="bg-hud" style="bottom:14px;left:14px;color:#ffd27a">Unknown-object detection OFF: press "Learn empty scene"</div><!-- ${HTML} unknown-objects-hud -->`;
+
+const OD_BG_SCRIPT = `/* ${HTML} unknown-objects-top-script */
+function updateBgTop(st) {
+  if (st === undefined) return;
+  const hud = $('bg-hud'), top = $('bg-btn-top');
+  $('bg-state').innerText = st === 'ready' ? 'On' : st === 'learning' ? 'Learning' : 'Off';
+  $('bg-state').style.color = st === 'ready' ? 'var(--lime)' : '';
+  top.innerText = st === 'learning' ? 'Learning… keep the view empty' : st === 'ready' ? 'Re-learn empty scene' : 'Learn empty scene';
+  top.disabled = st === 'learning';
+  hud.innerText = st === 'ready' ? 'Unknown-object detection ON'
+    : st === 'learning' ? 'Learning the empty scene… keep the view clear'
+    : 'Unknown-object detection OFF: press "Learn empty scene"';
+  hud.style.color = st === 'ready' ? 'var(--lime)' : '#ffd27a';
+}
+$('bg-btn-top').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint-top').innerText = m; }));
 
 `;
 
@@ -567,6 +599,14 @@ if (fs.existsSync(path.join(od, "app.py"))) {
         return t.replace(re, (m, sp, rest) => `${sp}"bg": _bg_status(),   ${PY} unknown-status\n${m}`);
       },
     ],
+    [
+      "unknown objects v2: compare in colour (red brush on a dark mat) + detect small objects (coin)",
+      (t) => {
+        if (t.includes("UNKNOWN_COLOUR_DIFF")) return "already";
+        const re = /# \[patch-register\] unknown-objects\n[\s\S]*?(?=@eel\.expose\ndef learn_background)/;
+        return re.test(t) ? t.replace(re, () => OD_UNKNOWN_CORE) : null;
+      },
+    ],
   ]);
   const html = path.join(od, "web", "index.html");
   if (fs.existsSync(html)) {
@@ -606,6 +646,37 @@ if (fs.existsSync(path.join(od, "app.py"))) {
           if (t.includes("registerEvent(${e.id})")) return "already";
           const old = "onclick=\"resolveEvent(${e.id},'dismissed')\">Dismiss</button>";
           return t.includes(old) ? t.replace(old, () => old + "<button class=\"mini\" onclick=\"registerEvent(${e.id})\">Register</button>") : null;
+        },
+      ],
+      [
+        "big Learn-empty-scene button under the Camera settings",
+        (t) => {
+          if (t.includes(`${HTML} unknown-objects-top -->`)) return "already";
+          const re = /(<input type="range" id="conf"[^>]*>\n      <\/div>)/;
+          return re.test(t) ? t.replace(re, (m) => m + OD_BG_BLOCK) : null;
+        },
+      ],
+      [
+        "status badge on the video (ON / OFF)",
+        (t) => {
+          if (t.includes(`${HTML} unknown-objects-hud`)) return "already";
+          const re = /(<div class="hud model">[^<]*<\/div>)/;
+          return re.test(t) ? t.replace(re, (m) => m + OD_BG_HUD) : null;
+        },
+      ],
+      [
+        "script for the new button + badge",
+        (t) => {
+          if (t.includes(`${HTML} unknown-objects-top-script`)) return "already";
+          return insertBefore(t, /loadCameras\(\);\nloop\(\);\n<\/script>/, OD_BG_SCRIPT);
+        },
+      ],
+      [
+        "page updates the new button + badge",
+        (t) => {
+          if (t.includes("updateBgTop(d.bg)")) return "already";
+          const old = "updateBg(d.bg);";
+          return t.includes(old) ? t.replace(old, () => "updateBg(d.bg); updateBgTop(d.bg);") : null;
         },
       ],
       [

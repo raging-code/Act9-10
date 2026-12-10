@@ -187,6 +187,7 @@ td .sw{display:inline-block;margin-right:9px}
         <div class="vf-msg" id="video-msg">Waiting for the camera to start…</div>
         <div class="hud live" id="live-tag"><i></i><span id="live-text">Offline</span></div>
         <div class="hud model">EfficientDet-Lite1</div>
+        <div class="hud" id="bg-hud" style="bottom:14px;left:14px;color:#ffd27a">Unknown-object detection OFF: press "Learn empty scene"</div><!-- [patch-register] unknown-objects-hud -->
       </div>
       <div class="throughput">
         <span>Throughput</span>
@@ -208,6 +209,11 @@ td .sw{display:inline-block;margin-right:9px}
         <select id="cam-select" aria-label="Camera"></select>
         <label class="f" for="conf">Minimum confidence <span id="conf-val">60%</span></label>
         <input type="range" id="conf" min="10" max="95" value="60">
+      </div>
+      <div class="blk" id="bg-blk"><!-- [patch-register] unknown-objects-top -->
+        <div class="h">Unknown objects <span id="bg-state">Off</span></div>
+        <button class="btn go" id="bg-btn-top" style="width:100%">Learn empty scene</button>
+        <div class="hint" id="bg-hint-top" style="margin:8px 0 0">Remove the objects you want to catch from the camera view, press this, then put them back.</div>
       </div>
 
       <div class="blk">
@@ -312,7 +318,7 @@ function setConnection(ok) {
 }
 
 function render(d) {
-  updateBg(d.bg); /* [patch-register] unknown-objects-hook */
+  updateBg(d.bg); updateBgTop(d.bg); /* [patch-register] unknown-objects-hook */
   if (d.registered_ver !== undefined && d.registered_ver !== regVer) { regVer = d.registered_ver; loadRegistered(); } /* [patch-register] register-items-hook */
   if (d.image) {
     lastFrameImage = 'data:image/jpeg;base64,' + d.image;
@@ -619,6 +625,21 @@ function registerEvent(id) {
     if (r.ok) resolveEvent(id, 'verified');
   });
 }
+
+/* [patch-register] unknown-objects-top-script */
+function updateBgTop(st) {
+  if (st === undefined) return;
+  const hud = $('bg-hud'), top = $('bg-btn-top');
+  $('bg-state').innerText = st === 'ready' ? 'On' : st === 'learning' ? 'Learning' : 'Off';
+  $('bg-state').style.color = st === 'ready' ? 'var(--lime)' : '';
+  top.innerText = st === 'learning' ? 'Learning… keep the view empty' : st === 'ready' ? 'Re-learn empty scene' : 'Learn empty scene';
+  top.disabled = st === 'learning';
+  hud.innerText = st === 'ready' ? 'Unknown-object detection ON'
+    : st === 'learning' ? 'Learning the empty scene… keep the view clear'
+    : 'Unknown-object detection OFF: press "Learn empty scene"';
+  hud.style.color = st === 'ready' ? 'var(--lime)' : '#ffd27a';
+}
+$('bg-btn-top').addEventListener('click', () => eel.learn_background()().then(m => { $('bg-hint-top').innerText = m; }));
 
 loadCameras();
 loop();

@@ -463,16 +463,16 @@ def confirm(dets, frame_area):
 
 # [patch-register] unknown-objects
 UNKNOWN_LABEL = "unknown object"
-UNKNOWN_DIFF = 35               # grey-level change (0-255) that counts as "different from the empty scene"
-UNKNOWN_MIN_FRAC = 0.012        # a changed area must cover at least 1.2% of the frame
+UNKNOWN_COLOUR_DIFF = 40        # colour change (0-255, strongest of B/G/R) that counts as "different from the empty scene"
+UNKNOWN_MIN_FRAC = 0.004        # a changed area must cover at least 0.4% of the frame (a coin is ~1%)
 UNKNOWN_COVERED = 0.4           # ignore it if a recognised object already covers this much of it
 BG_FRAMES = 15                  # frames averaged to learn the empty scene
 _bg = {"img": None, "acc": None, "n": 0, "learning": False}
 
 
 def _bg_prep(frame):
-    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return cv2.GaussianBlur(g, (21, 21), 0).astype(np.float32)
+    small = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)   # half size = 4x faster on a Pi
+    return cv2.GaussianBlur(small, (9, 9), 0).astype(np.float32)        # colour, so a red brush on a dark mat is seen
 
 
 def _bg_status():
@@ -502,19 +502,20 @@ def _with_unknown(frame, dets):
 def unknown_blobs(frame, dets):
     h, w = frame.shape[:2]
     cur, ref = _bg_prep(frame), _bg["img"]
+    k = 2.0                                          # the comparison runs at half size
     if cur.shape != ref.shape:                      # camera / resolution changed: scene must be re-learned
         return []
     diff = cur - ref
-    diff = np.abs(diff - np.median(diff))           # ignore a global brightness shift (auto exposure)
-    mask = (diff > UNKNOWN_DIFF).astype(np.uint8) * 255
+    diff = np.abs(diff - np.median(diff[::2, ::2].reshape(-1, 3), axis=0))   # ignore a global brightness shift
+    mask = (diff.max(axis=2) > UNKNOWN_COLOUR_DIFF).astype(np.uint8) * 255
     if mask.mean() / 255.0 > 0.5:                   # most of the image changed: camera moved or lights flipped
         return []
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     out = []
     for c in cnts:
-        x, y, bw, bh = cv2.boundingRect(c)
+        x, y, bw, bh = [int(v * k) for v in cv2.boundingRect(c)]    # back to full-frame pixels
         area = bw * bh
         if area < UNKNOWN_MIN_FRAC * w * h:
             continue
@@ -526,7 +527,7 @@ def unknown_blobs(frame, dets):
             covered = max(covered, ix * iy / float(area))
         if covered >= UNKNOWN_COVERED:
             continue
-        out.append({"label": UNKNOWN_LABEL, "conf": round(float(cv2.contourArea(c)) / area, 2), "cls": -1,
+        out.append({"label": UNKNOWN_LABEL, "conf": round(float(cv2.contourArea(c)) * k * k / area, 2), "cls": -1,
                     "foreign": True, "box": (int(x), int(y), int(x + bw), int(y + bh))})
     return out
 
